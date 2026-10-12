@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.41";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.42";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -3058,6 +3058,57 @@ async function catNameMap(env) {
   } catch (e) {}
   return m;
 }
+/* ═══ v10.42 支出分类：跟前端 catKey() 一模一样的判断 ═══
+   ⚠️ 真实踩到（周报 10/12）：「最多：其他 S$703.64」，可 app 里根本没有 700 的「其他」。
+   原因：周报用 `r.category || "other"` —— 存进库时分类栏是空的（例 FLYSCOOT S$605.30），一律算「其他」；
+   app 却会继续往下找：商家记忆 → 商家名关键字（scoot → 旅游）。两边分类方法不同 → 数字对不上。
+   现在照搬前端那一套，顺序一字不差：
+     ① 退款抵扣（收入 + offset）→ 它选的支出分类（无效就 other），金额记负数
+     ② 存的分类还在你的分类表里 → 用它
+     ③ 商家记忆（merchant_rules，通用名不套）→ 分类还在 → 用它
+     ④ 商家名关键字（classifyKeyword 原样搬过来）
+   分类表：app_settings.categories 的 expense；没存过 → 前端预设那一套（CAT_DEF）。
+   ⚠️ 以后改前端 classifyKeyword / CAT_DEF，这里要一起改（validation 有守卫会对两边）。 */
+const CAT_DEF_KEYS = ["food", "fruit", "snack", "beauty", "daily", "shop", "transport", "fun", "home", "reno", "travel", "health", "other"];
+function catKeyword(m) {
+  const s = (m || "").toLowerCase();
+  if (/food|kopi|toast|restaurant|cafe|coffee|mcdonald|kfc|makan|hawker|eat|jia|zi char|nasi|chicken rice|tai fung|餐|饭|面|茶/.test(s)) return "food";
+  if (/fruit|水果|apple|orange|banana/.test(s)) return "fruit";
+  if (/snack|零食|candy|chocolate|冰/.test(s)) return "snack";
+  if (/beauty|cosmetic|sephora|skincare|美妆|化妆|护肤|防晒|香水/.test(s)) return "beauty";
+  if (/fairprice|ntuc|grocer|sheng siong|cold storage|giant|mart|provision|watson|guardian|unity|日用|纸巾|electric|water|singtel|starhub|m1|bill|utilit/.test(s)) return "daily";
+  if (/uniqlo|shopee|lazada|zara|h&m|store|mall|taobao|decathlon|衣|裤|鞋|包|购物/.test(s)) return "shop";
+  if (/mrt|bus|grab|gojek|taxi|comfort|transit|ez-link|shell|esso|caltex|parking|smrt|地铁|公交|车/.test(s)) return "transport";
+  if (/netflix|spotify|cinema|golden village|gv |game|steam|disney|娱乐|电影/.test(s)) return "fun";
+  if (/icloud|rent|insurance|家用|房租/.test(s)) return "home";
+  if (/装修|hardware|ikea|renovation/.test(s)) return "reno";
+  if (/travel|hotel|airbnb|flight|airline|scoot|klook|agoda|expedia|旅游|机票/.test(s)) return "travel";
+  if (/clinic|pharmacy|hospital|dental|polyclinic|医|药/.test(s)) return "health";
+  return "other";
+}
+async function expCatCtx(env) {
+  let keys = null;
+  try {
+    const r = await env.DB.prepare("SELECT v FROM app_settings WHERE k='categories'").first();
+    if (r) { const j = JSON.parse(r.v); const e = j && j.expense;
+      if (e && typeof e === "object") { const ks = Object.keys(e).filter((k) => e[k] && e[k].n); if (ks.length) keys = ks; } }
+  } catch (e) {}
+  const rules = {};
+  try {
+    const rl = await env.DB.prepare("SELECT merchant_key, category FROM merchant_rules").all();
+    for (const x of (rl && rl.results) || []) if (x && x.merchant_key) rules[x.merchant_key] = x.category;
+  } catch (e) {}
+  return { valid: new Set(keys || CAT_DEF_KEYS), rules };
+}
+function expCatKey(r, ctx) {
+  const ok = (c) => !!c && ctx.valid.has(c);
+  if (r.type === "income" && r.offset) return ok(r.category) ? r.category : "other";   // ① 退款抵扣
+  if (ok(r.category)) return r.category;                                              // ② 存的分类
+  const mk = merchantKey(r.merchant);
+  if (!isGeneric(mk) && ok(ctx.rules[mk])) return ctx.rules[mk];                       // ③ 商家记忆
+  const k = catKeyword(r.merchant);                                                    // ④ 关键字
+  return ok(k) ? k : "other";
+}
 /* 上周（SGT 周一→周日）汇总 + 跟前一周比。只读 expenses，绝不写账。 */
 async function weeklyDigest(env) {
   const sgt = new Date(Date.now() + 8 * 3600000);
@@ -3072,15 +3123,19 @@ async function weeklyDigest(env) {
   // 下界取「上周前 4 周」和「当月1号」里更早的那个 —— 覆盖「跟平常比」和「预算」两项，仍是 string 下界、便宜。
   const base = dk(monIdx - 35);
   const lo = base < monthStart ? base : monthStart;
-  const rs = await env.DB.prepare("SELECT ts, amount, currency, type, category, merchant FROM expenses WHERE ts >= ?").bind(lo).all();
-  const rows = (rs.results || []).filter(r => r.type !== "income");
+  const rs = await env.DB.prepare("SELECT ts, amount, currency, type, category, merchant, offset FROM expenses WHERE ts >= ?").bind(lo).all();
+  /* v10.42 跟 app 对齐：支出 + 退款抵扣（收入且 offset=1，金额记负数，扣回它选的那个支出分类）。
+     普通收入不算。分类走 expCatKey（跟前端 catKey 同一套），不再「分类栏空 = 其他」。 */
+  const rows = (rs.results || []).filter(r => r.type !== "income" || r.offset);
+  const ctx = await expCatCtx(env);
   const diOf = d => Math.round(Date.parse(d + "T00:00:00Z") / 86400000);
   let lw = 0, baseSum = 0; const byCat = {}, monthCat = {}; const baseWeeks = new Set(); let big = null;
   for (const r of rows) {
-    const d = sgtDayKey(r.ts), v = sgd(r), di = diOf(d);
-    if (d >= lwStart && d <= lwEnd) { lw += v; const c = r.category || "other"; byCat[c] = (byCat[c] || 0) + v; if (!big || v > big.v) big = { v, m: r.merchant }; }
+    const off = r.type === "income";                       // 走到这里的收入一定是退款抵扣
+    const d = sgtDayKey(r.ts), v = sgd(r) * (off ? -1 : 1), di = diOf(d), c = expCatKey(r, ctx);
+    if (d >= lwStart && d <= lwEnd) { lw += v; byCat[c] = (byCat[c] || 0) + v; if (!off && (!big || v > big.v)) big = { v, m: r.merchant }; }
     else if (di >= monIdx - 35 && di <= monIdx - 8) { baseSum += v; baseWeeks.add(Math.floor((monIdx - 8 - di) / 7)); }   // 上周之前 4 周
-    if (d >= monthStart) { const c = r.category || "other"; monthCat[c] = (monthCat[c] || 0) + v; }                       // 当月至今按分类（预算用）
+    if (d >= monthStart) monthCat[c] = (monthCat[c] || 0) + v;                                                               // 当月至今按分类（预算用）
   }
   const topCat = Object.entries(byCat).sort((a, b) => b[1] - a[1])[0] || null;
   // 「跟平常比」：上周 vs 前 4 周的每周平均（≥2 周有数据才算，避免新用户没基准）

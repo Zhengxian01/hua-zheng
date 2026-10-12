@@ -78,6 +78,7 @@ const TALLY = [];   // [{ name, pass, warn, fail, skipped }]
 const WORKER_EXPORTS = [
   /* parser 那组 */ 'parseRaw', 'parseDBS', 'parseDBSPayNowIn', 'parsePayLahRefund', 'parseOCBC', 'parseOCBCWithdrawal', 'parsePayNow', 'parseNETS', 'parseMariBank',
   'parseMaybankShot', 'parsePayLahShot', 'parseTnGShot', 'mailText', 'guessTxn', 'ingestRaw',
+  /* 周报那组 */ 'weeklyDigest', 'weeklyBody', 'catNameMap', 'catKeyword', 'CAT_DEF_KEYS',
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
 ];
@@ -1901,6 +1902,47 @@ async function suiteIron(W) {
     (I.length === 1 && I[0].merchant === 'SM TUN AMINAH')
       ? ok('先截的那张没读到商家（TnG Transfer）→ 后截详情页时补上「SM TUN AMINAH」，仍 1 笔')
       : bad('补商家名没生效', JSON.stringify(I.map(x => x.merchant)));
+  }
+
+  /* ── §D1w v10.42 周报分类必须跟 app 一模一样 ──
+     真实踩到：周报「最多：其他 S$703.64」，app 里根本没这么多「其他」。周报用 `category || "other"`，
+     分类栏空的（FLYSCOOT S$605.30）全算其他；app 会继续查商家记忆 → 商家名关键字（scoot → 旅游）。 */
+  head('§D1w 周报分类 = app 分类（v10.42）');
+  if (typeof W.weeklyDigest !== 'function' || typeof W.catKeyword !== 'function') { console.log(`${L.warn}  §D1w 跳过：worker 没导出 weeklyDigest/catKeyword${L.off}`); }
+  else {
+    const IX = fs.readFileSync(path.join(path.dirname(path.resolve('worker.js')), 'index.html'), 'utf8');
+    /* ① 关键字分类：把前端 classifyKeyword 原样拿出来跑，跟 worker 的 catKeyword 逐个比 */
+    const fa = IX.indexOf('function classifyKeyword('), fb = IX.indexOf('return"other";}', fa) + 'return"other";}'.length;
+    let feKw = null; try { feKw = (0, eval)('(' + IX.slice(fa, fb).replace(/^function classifyKeyword/, 'function') + ')'); } catch (e) {}
+    const SAMPLES = ['FLYSCOOT.COM SINGAPO', 'Scoot Airlines', 'KOPI', 'Ya Kun Kaya Toast', 'GRAB*RIDE', 'SMRT', 'NTUC FAIRPRICE', 'Sheng Siong',
+      'SHOPEE SG', 'Taobao', 'Netflix.com', 'GV Plaza', 'iCloud', 'IKEA', 'Agoda', 'Polyclinic', 'GUARDIAN', 'Sephora', '水果摊', '零食店',
+      'RANDOM PTE', '', null, '饭', '房租', 'Golden Village', 'SINGTEL BILL', 'starbucks coffee', 'airbnb'];
+    const diff = feKw ? SAMPLES.filter(m => feKw(m) !== W.catKeyword(m)).map(m => `${m}: app=${feKw(m)} 周报=${W.catKeyword(m)}`) : ['抓不到前端 classifyKeyword'];
+    diff.length === 0 ? ok(`关键字分类：worker catKeyword 跟 app classifyKeyword 逐个一致（${SAMPLES.length} 个商家名）`) : bad('周报跟 app 的关键字分类不一致（改了一边忘了改另一边）', diff.slice(0, 4).join(' ｜ '));
+    /* ② 预设分类表要一致 */
+    const ca = IX.indexOf('const CAT_DEF='), cb = IX.indexOf('};', ca) + 1;
+    let feKeys = null; try { feKeys = Object.keys((0, eval)('(' + IX.slice(ca + 'const CAT_DEF='.length, cb) + ')')); } catch (e) {}
+    (feKeys && JSON.stringify(feKeys) === JSON.stringify(W.CAT_DEF_KEYS)) ? ok('预设支出分类表 worker = app（CAT_DEF）') : bad('worker 的 CAT_DEF_KEYS 跟 app 的 CAT_DEF 不一样', `${feKeys} ≠ ${W.CAT_DEF_KEYS}`);
+    /* ③ 真实那一周：FLYSCOOT（分类栏空）+ 商家记忆 + 真其他 + 退款抵扣 + 普通收入 */
+    const sgt = new Date(Date.now() + 8 * 3600e3), mon = Math.floor(sgt.getTime() / 864e5) - ((sgt.getUTCDay() + 6) % 7);
+    const lwTs = (o, t = '12:00:00') => new Date((mon - 7 + o) * 864e5).toISOString().slice(0, 10) + 'T' + t + '+08:00';
+    const EX = [
+      { ts: lwTs(1), amount: 605.30, currency: 'SGD', type: 'expense', category: null, merchant: 'FLYSCOOT.COM SINGAPO' },
+      { ts: lwTs(2), amount: 98.34, currency: 'SGD', type: 'expense', category: null, merchant: '(NEX) SINGAPORE' },
+      { ts: lwTs(2, '13:00:00'), amount: 12.50, currency: 'SGD', type: 'expense', category: 'food', merchant: 'KOPI' },
+      { ts: lwTs(3), amount: 30, currency: 'SGD', type: 'expense', category: null, merchant: 'RANDOM PTE' },
+      { ts: lwTs(4), amount: 20, currency: 'SGD', type: 'income', offset: 1, category: 'shop', merchant: 'REFUND SHOP' },
+      { ts: lwTs(5), amount: 500, currency: 'SGD', type: 'income', offset: 0, category: 'salary', merchant: 'ACME' },
+    ];
+    const SET = { categories: JSON.stringify({ expense: { food: { n: '餐饮' }, shop: { n: '购物' }, travel: { n: '旅游' }, other: { n: '其他' } }, income: {} }) };
+    const prepare = (sql) => ({ bind: (...a) => ({ all: async () => ({ results: /FROM expenses/.test(sql) ? EX.filter(r => r.ts >= a[0]) : [] }), first: async () => null, run: async () => ({ meta: {} }) }),
+      first: async () => { const m = sql.match(/k='(\w+)'/); const v = m && SET[m[1]]; return v ? { v } : null; },
+      all: async () => ({ results: /merchant_rules/.test(sql) ? [{ merchant_key: '(NEX)', category: 'shop' }] : [] }), run: async () => ({ meta: {} }) });
+    const env = { DB: { prepare } };
+    const dg = await W.weeklyDigest(env), body = W.weeklyBody(dg, await W.catNameMap(env));
+    (dg.topCat && dg.topCat[0] === 'travel' && Math.abs(dg.topCat[1] - 605.30) < 0.01 && /最多：旅游 S\$605\.30/.test(body))
+      ? ok('分类栏空的 FLYSCOOT S$605.30 → 周报「最多：旅游」（不再算进其他）') : bad('周报又把分类栏空的账算成「其他」', JSON.stringify(dg.topCat) + ' / ' + body.split('\n')[1]);
+    Math.abs(dg.lw - 726.14) < 0.01 ? ok('上周总额跟 app 一样扣掉退款抵扣、不算普通收入（S$726.14）') : bad('周报总额跟 app 不一致（退款抵扣 / 收入处理不同）', String(dg.lw));
   }
 
   head('§D1g OCBC 存款 → Refund 收入（v10.21）');
