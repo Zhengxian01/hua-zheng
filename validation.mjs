@@ -914,6 +914,42 @@ Status    Successful
 Transaction No.    20261010TNGDMYNB030OQRmlp34u9
 1`;
 
+/* ── ⑪ Maybank(MAE)「Scan & Pay」付款【成功页】（真实：BEUTEA KSL RM38.00）──
+      商家在金额【下面】、没有 Reference Number/Terminal ID/卡号，参考号是 QR+数字。三种 OCR 排版都要同一个结果。 */
+const MAE_SUCC = `13:25
+Payment successful
+RM 38.00
+BEUTEA KSL
+Reference ID
+QR72877883
+Date & time
+17 Oct 2026, 1:25 PM
+Transaction Type
+Scan & Pay
+Share Receipt
+Done`;
+const MAE_SUCC_1LINE = `13:25
+Payment successful
+RM 38.00
+BEUTEA KSL
+Reference ID    QR72877883
+Date & time    17 Oct 2026, 1:25 PM
+Transaction Type    Scan & Pay
+Share Receipt
+Done`;
+const MAE_SUCC_COLS = `13:25
+Payment successful
+RM 38.00
+BEUTEA KSL
+Reference ID
+Date & time
+Transaction Type
+QR72877883
+17 Oct 2026, 1:25 PM
+Scan & Pay
+Share Receipt
+Done`;
+
 const TNG_PAID_1LINE = `12:15
 RM 185.00
 Transferred
@@ -978,6 +1014,9 @@ const REAL = {
   '⑨ TnG 截图 · QR成功页同行': TNG_QR_1LINE,
   '⑩ TnG 截图 · QR详情页分行': TNG_QR_DETAIL,
   '⑩ TnG 截图 · QR详情页同行': TNG_QR_DETAIL_1LINE,
+  '⑪ Maybank 截图 · 成功页分行': MAE_SUCC,
+  '⑪ Maybank 截图 · 成功页同行': MAE_SUCC_1LINE,
+  '⑪ Maybank 截图 · 成功页分两栏': MAE_SUCC_COLS,
 };
 
 /* 每封信的寄件人（分流闸门会看 from） */
@@ -1002,6 +1041,9 @@ const FROM = {
   '⑨ TnG 截图 · QR成功页同行': '',
   '⑩ TnG 截图 · QR详情页分行': '',
   '⑩ TnG 截图 · QR详情页同行': '',
+  '⑪ Maybank 截图 · 成功页分行': '',
+  '⑪ Maybank 截图 · 成功页同行': '',
+  '⑪ Maybank 截图 · 成功页分两栏': '',
 };
 
 /* ── MIME 信封工具 ── */
@@ -1035,6 +1077,7 @@ const EXPECT = {
   '⑧ TnG 成功页':   ['tng', 'MYR', 185.00, 'KUA KIM SIA',               'TnG',  '2026-10-08T12:15:30+08:00', 'tng:shot:2026-10-08T12:15:30+08:00:185'],
   '⑨ TnG QR成功页': ['tng', 'MYR',  54.05, 'SM TUN AMINAH',             'TnG',  '2026-10-10T18:55:03+08:00', 'tng:shot:2026-10-10T18:55:03+08:00:54.05'],
   '⑩ TnG QR详情页': ['tng', 'MYR',  54.05, 'SM TUN AMINAH',             'TnG',  '2026-10-10T18:55:03+08:00', 'tng:shot:2026-10-10T18:55:03+08:00:54.05'],   // 跟 ⑨ 同一个指纹 = 同一笔
+  '⑪ Maybank 成功页': ['mbb', 'MYR', 38.00, 'BEUTEA KSL',              null,   '2026-10-17T13:25:00+08:00', 'mbb:qr:2026-10-17T13:25:00+08:00:38:QR72877883'],
 };
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -1843,7 +1886,7 @@ async function suiteIron(W) {
   /* ── §D1t v10.40 TnG 同一笔、不同页面（付款成功页 + 事后详情页）只算一笔 ──
      成功页没 UUID（指纹 tng:shot:时间:金额），详情页有 UUID（指纹 tng:UUID）→ hash 对不上。
      靠「日期时间(到秒) + 金额，一边成功页一边详情页」对撞。但两张都是详情页、UUID 不同 = 真的两笔，绝不能并。 */
-  head('§D1t TnG 成功页 + 详情页 = 同一笔（v10.40 · v10.41 名字锁+补名）');
+  head('§D1t TnG / Maybank 成功页 + 详情页 = 同一笔（v10.40–v10.43）');
   if (typeof W.ingestRaw !== 'function') { console.log(`${L.warn}  §D1t 跳过：worker 没导出 ingestRaw${L.off}`); }
   else {
     const mkTng = () => {
@@ -1861,7 +1904,7 @@ async function suiteIron(W) {
           return { meta: { changes: 0 } };
         },
         first: async () => (/WHERE hash=\?/i.test(sql) ? (ex.find(e => e.hash === a[0]) || null) : null),
-        all: async () => (/FROM expenses WHERE source='tng'/i.test(sql) ? { results: ex.filter(e => e.source === 'tng' && e.ts >= a[0] && e.ts <= a[1]) } : { results: [] }),
+        all: async () => (/FROM expenses WHERE source=\?/i.test(sql) ? { results: ex.filter(e => e.source === a[0] && e.ts >= a[1] && e.ts <= a[2]) } : { results: [] }),
       }), all: async () => ({ results: [] }), first: async () => null, run: async () => ({ meta: {} }) });
       return { env: { DB: { prepare } }, ex };
     };
@@ -1879,7 +1922,10 @@ async function suiteIron(W) {
     const P2P_DET = (who, time, uuid) => `12:20\nDetails\n-RM185.00\nTransaction Type\nTransfer to Wallet\nTransfer To\n${who}\nPayment Method\neWallet Balance\nDate/Time\n08/10/2026 ${time}\nWallet Ref\n20261008111217000101001719169678800001\nStatus\nSuccessful\nTransaction No.\n${uuid}`;
     /* 成功页读不到商家（OCR 把标签/值分两栏读，Merchant 下一行变成 Transaction Type）→ 只剩通用名 */
     const SUC_NONAME = `18:55\nRM 54.05\nPaid\nMerchant\nTransaction Type\nDate/Time\neWallet Ref No.\nPayment Method\n10/10/2026 18:55:03\neWallet Balance\nDone`;
-    let A, B, C, D, E, F, G, H, I;
+    /* v10.43 Maybank(MAE)：Scan & Pay 成功页 + 事后详情页（同一笔）；以及同一分钟同金额、但参考号不同的两张成功页 */
+    const MAE_S = (ref = 'QR72877883', merchant = 'BEUTEA KSL') => `13:25\nPayment successful\nRM 38.00\n${merchant}\nReference ID\n${ref}\nDate & time\n17 Oct 2026, 1:25 PM\nTransaction Type\nScan & Pay\nDone`;
+    const MAE_D = `13:40\n17 Oct 2026, 1:25 PM\nBEUTEA KSL\n-RM 38.00\nPayment\nReference Number\nMerchant name\nTerminal ID\nMerchant ID\nApproval Code\nMaybank Debit Card Visa\n************ 3869\n620605099999\nBEUTEA KSL\n91100419\n048800001792720\n151090\nShare Receipt`;
+    let A, B, C, D, E, F, G, H, I, M1, M2, M3;
     try {
       A = await sc(SUC, DET('18:55:03', U1));          // 先成功页、后详情页
       B = await sc(DET('18:55:03', U1), SUC);          // 先详情页、后成功页
@@ -1890,6 +1936,9 @@ async function suiteIron(W) {
       G = await sc(P2P_SUC('KUA KIM SIA'), P2P_DET('KUA KIM SIA', '12:15:30', U1));   // 转账成功页 + 转账详情页
       H = await sc(P2P_SUC('KUA KIM SIA'), P2P_DET('LIEW XIN YI', '12:15:50', U2));   // 同金额、20 秒内、但转给不同的人 → 两笔
       I = await run(SUC_NONAME, QR_DET);               // 先截的那张没读到商家 → 后截详情页补上名字
+      M1 = await sc(MAE_S(), MAE_D);                   // Maybank 成功页 + 详情页（同一笔）
+      M2 = await sc(MAE_D, MAE_S());                   // 反方向
+      M3 = await sc(MAE_S('QR72877883'), MAE_S('QR72877999'));   // 同一分钟、同金额、参考号不同 = 两笔
     } finally { console.log = _log; }
     A === 1 ? ok('先成功页、后详情页（同一笔）→ 只记 1 笔') : bad('同一笔截两页变成两笔', `${A} 笔`);
     B === 1 ? ok('先详情页、后成功页（同一笔）→ 只记 1 笔') : bad('同一笔截两页变成两笔（反方向）', `${B} 笔`);
@@ -1902,6 +1951,9 @@ async function suiteIron(W) {
     (I.length === 1 && I[0].merchant === 'SM TUN AMINAH')
       ? ok('先截的那张没读到商家（TnG Transfer）→ 后截详情页时补上「SM TUN AMINAH」，仍 1 笔')
       : bad('补商家名没生效', JSON.stringify(I.map(x => x.merchant)));
+    M1 === 1 ? ok('Maybank Scan&Pay 成功页 + 事后详情页（同一笔）→ 1 笔') : bad('Maybank 同一笔截两页变两笔', `${M1} 笔`);
+    M2 === 1 ? ok('Maybank 先详情页、后成功页 → 1 笔') : bad('Maybank 同一笔截两页变两笔（反方向）', `${M2} 笔`);
+    M3 === 2 ? ok('Maybank 同一分钟同金额、参考号不同的两张成功页 → 2 笔（没被并）') : bad('Maybank 两笔不同付款被并成一笔', `${M3} 笔`);
   }
 
   /* ── §D1w v10.42 周报分类必须跟 app 一模一样 ──

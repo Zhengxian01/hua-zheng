@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.42";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.43";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -4342,7 +4342,7 @@ function parseTnGShot(raw) {
     source: "tng",
     /* 原文里留完整 eWallet Ref（就算没拿来当指纹，对账时看得到）。
        v10.41 再留一份「截图上读到的原始商家名」：expenses.merchant 之后可能被你改名 / 被商家记忆换成别名，
-       tngTwin 判断「两张截图是不是同一家」要看原始名，不能看改过的名。 */
+       shotTwin 判断「两张截图是不是同一家」要看原始名，不能看改过的名。 */
     raw: `TnG ${ref || wfull || "shot"}${merchant ? " · " + merchant : ""}`,
     hash: ref ? `tng:${ref}` : `tng:shot:${ts}:${amount}`,
   }];
@@ -4693,24 +4693,57 @@ function parseMaybankShot(raw) {
   const twelve = [...new Set(t.match(/(?<!\d)\d{12}(?!\d)/g) || [])];
   const ref = twelve.length === 1 ? twelve[0] : "";
 
+  /* ⚠️ v10.43 MAE「Scan & Pay」付款【成功页】（付完立刻弹出的那一屏，真实样本 BEUTEA KSL RM38.00）：
+       Payment successful
+       RM 38.00
+       BEUTEA KSL                ← 商家在金额【下面】（详情页是在上面），而且没有标签
+       Reference ID   QR72877883
+       Date & time    17 Oct 2026, 1:25 PM
+       Transaction Type   Scan & Pay
+     跟详情页的差别：没有 Reference Number / Terminal ID / 卡号；商家位置相反；参考号是 `QR+数字`。
+     日期格式两页一样，上面那条日期正则直接通吃。
+     指纹 mbb:qr:<时间>:<金额>:<参考号>：
+       · 参考号也放进去 → 同一分钟、同金额的两笔不同付款也分得开（成功页只到「分钟」，不像 TnG 有秒）；
+       · 万一参考号其实是店家固定的 QR 编号（每笔都一样），前面还有时间+金额，不会把两笔并成一笔。 */
+  const succ = /Payment\s+successful/i.test(t) && /Reference\s*ID/i.test(t);
+  let qref = "", ttype = "";
+  if (succ) {
+    const qm = t.match(/Reference\s*ID[ \t]*[:：]?[ \t]*\n?[ \t]*([A-Z]{1,4}\d{5,}|\d{6,})(?![\dA-Za-z])/)
+            || t.match(/(?<![A-Za-z\d])(QR\d{5,})(?!\d)/);          // OCR 把标签/值分两栏读时，退而找 QR+数字
+    qref = qm ? qm[1] : "";
+    const tm = t.match(/Transaction\s*Type[ \t]*[:：]?[ \t]*\n?[ \t]*([^\n]+)/i);
+    ttype = tm ? tm[1].trim() : "";
+  }
+
   // 坑 5：卡号后四位
   const cm = t.match(/\*{2,}\s*(\d{4})\b/);
   const last4 = cm ? cm[1] : null;
 
-  // 商家名：金额上面那行（Merchant name 那块 OCR 顺序不稳，用标题行最稳）
-  const nm = t.match(/\n([^\n]+?)\n\s*-?\s*RM\s*[\d,]/);
-  let merchant = nm ? nm[1].trim().replace(/\s{2,}/g, " ") : "";
-  if (/^(payment|reference number|merchant name|details)$/i.test(merchant)) merchant = "";
+  // 商家名：详情页 = 金额上面那行（Merchant name 那块 OCR 顺序不稳，用标题行最稳）
+  //        成功页 = 金额【下面】那行（上面是 Payment successful）
+  const LABELS = /^(payment|payment successful|reference number|reference id|merchant name|details|date\s*&\s*time|transaction type|scan\s*&\s*pay|share receipt|done)$/i;
+  let merchant = "";
+  if (succ) {
+    const nm2 = t.match(/(?:^|\n)\s*-?\s*RM\s*[\d,]+\.\d{2}[ \t]*\n[ \t]*([^\n]+)/);
+    merchant = nm2 ? nm2[1].trim().replace(/\s{2,}/g, " ") : "";
+    if (LABELS.test(merchant) || /\d{1,2}\s+[A-Za-z]{3}\s+\d{4}/.test(merchant) || /^[A-Z]{0,4}\d{5,}$/.test(merchant)) merchant = "";
+  } else {
+    const nm = t.match(/\n([^\n]+?)\n\s*-?\s*RM\s*[\d,]/);
+    merchant = nm ? nm[1].trim().replace(/\s{2,}/g, " ") : "";
+    if (/^(payment|reference number|merchant name|details)$/i.test(merchant)) merchant = "";
+  }
 
   return [{
     ts, amount, currency: "MYR",
     merchant: merchant || "Maybank",
     /* v9.72 只有「Transfer to Wallet」是转账给人；其他（GSC 电影院之类）是商家消费，照常硬记分类。 */
-    isPerson: /Transfer to Wallet/i.test(t),
+    isPerson: succ ? /transfer/i.test(ttype) : /Transfer to Wallet/i.test(t),   // 成功页：Transaction Type 是转账才算转给人（Scan & Pay = 商家）
     card_last4: last4,
     source: "mbb",
-    raw: `Maybank ${ref || "shot"}`,
-    hash: ref ? `mbb:${ref}` : `mbb:shot:${ts}:${amount}`,
+    /* v10.43 raw 多留一份「截图上读到的原始商家名」→ 同一笔截两页去重时，拿它判断是不是同一家（见 shotTwin） */
+    raw: `Maybank ${(succ ? qref : ref) || "shot"}${merchant ? " · " + merchant : ""}`,
+    hash: succ ? `mbb:qr:${ts}:${amount}${qref ? ":" + qref : ""}`
+               : (ref ? `mbb:${ref}` : `mbb:shot:${ts}:${amount}`),
   }];
 }
 
@@ -4784,7 +4817,10 @@ function parseRaw(raw, from) {
   const chain = [
     [() => /DBS|digibank|POSB/i.test(raw) && /received\s+[A-Z]{3}\s*[\d,]+\.\d{2}\s+via\s+PayNow/i.test(raw), () => parseDBSPayNowIn(raw)],
     [() => isNetsQR(raw), () => parseNETS(raw)],
-    [() => /Reference Number/i.test(raw) && /RM\s*[\d,]+\.\d{2}/.test(raw) && /(Maybank|Terminal ID|Approval Code|Merchant ID)/i.test(raw), () => parseMaybankShot(raw)],
+    /* Maybank：详情页靠 Reference Number + Maybank/Terminal ID…；v10.43 MAE「Scan & Pay」成功页没有这些字，
+       改认「Payment successful + Reference ID + RM 金额」三条同时成立。 */
+    [() => (/Reference Number/i.test(raw) && /RM\s*[\d,]+\.\d{2}/.test(raw) && /(Maybank|Terminal ID|Approval Code|Merchant ID)/i.test(raw))
+        || (/Payment\s+successful/i.test(raw) && /Reference\s*ID/i.test(raw) && /RM\s*[\d,]+\.\d{2}/.test(raw)), () => parseMaybankShot(raw)],
     /* TnG：详情页靠 eWallet Balance/Wallet Ref/Transfer to Wallet；v10.38 付款后立刻弹出的「成功页」
        没有这些字（只有 Transferred + Receiver + Date & Time）→ 补一条闸门：RM 金额 + Transferred + Receiver。
        钉得够死（三个条件同时成立），不会误吃别家的截图。 */
@@ -4834,44 +4870,53 @@ function parseRaw(raw, from) {
    要误并只可能是「一分钟内、同金额、一笔截成功页另一笔截详情页」—— 极少，而且通知会写
    「跳过 1 笔（记过了）」，看得到、可以手动补。 */
 const TNG_TWIN_MS = 60 * 1000;
+/* v10.43 通用化：不只 TnG，Maybank(MAE) 也一样有「付完立刻弹的成功页」+「事后的交易详情页」两种截图，
+   两页指纹也对不上（成功页 mbb:qr:时间:金额:QR参考号 / 详情页 mbb:12位参考号）→ 同一套去重。
+   isSucc = 这个指纹是不是「成功页」那一种；只合并「一边成功页、一边详情页」。
+   ⚠️ TnG 的判断跟 v10.41 一字不差（tng:shot: = 成功页那一类）。 */
+const SHOT_TWIN = {
+  tng: { label: "TnG",     isSucc: (h) => h.startsWith("tng:shot:") },
+  mbb: { label: "Maybank", isSucc: (h) => h.startsWith("mbb:qr:") },
+};
 /* v10.41 商家名当第二道锁。
    名字只拿「截图上读到的原始名」比（存在 raw 的「 · 名字」那段）—— expenses.merchant 可能被你改过名 /
    被商家记忆换成别名，拿它比会把真的同一笔误判成两家。
-   通用名（TnG Transfer）或旧资料没存原始名 → 不当证据，照旧只靠时间+金额。 */
-const tngGeneric = (s) => !s || /^\s*(?:tng(?:\s*(?:transfer|ewallet))?|touch\s*'?n\s*go)?\s*$/i.test(String(s));
-const tngWords = (s) => String(s || "").toUpperCase()
+   通用名（TnG Transfer / Maybank）或旧资料没存原始名 → 不当证据，照旧只靠时间+金额。 */
+const shotGeneric = (s) => !s || /^\s*(?:tng(?:\s*(?:transfer|ewallet))?|touch\s*'?n\s*go|maybank)?\s*$/i.test(String(s));
+const shotWords = (s) => String(s || "").toUpperCase()
   .replace(/^\s*(?:DUITNOW\s*QR|DUITNOW|PAYMENT)\s*[-:\u2013]\s*/, "")
   .split(/[^A-Z0-9]+/).filter((w) => w.length >= 2);
-const tngOrigName = (raw) => { const m = String(raw || "").match(/^TnG \S+ · (.+)$/); return m ? m[1].trim() : ""; };
+const shotOrigName = (raw) => { const m = String(raw || "").match(/^(?:TnG|Maybank) \S+ · (.+)$/); return m ? m[1].trim() : ""; };
 /* 两个名字「明显是不同家」：都是真名字，而且一个共同的字都没有 */
-function tngNameClash(a, b) {
-  if (tngGeneric(a) || tngGeneric(b)) return false;
-  const A = tngWords(a), B = new Set(tngWords(b));
+function shotNameClash(a, b) {
+  if (shotGeneric(a) || shotGeneric(b)) return false;
+  const A = shotWords(a), B = new Set(shotWords(b));
   return A.length > 0 && B.size > 0 && !A.some((w) => B.has(w));
 }
 /* 回传「这一笔其实已经记过了」的那笔（同指纹 或 另一页的同一笔），没有就 null。 */
-async function tngTwin(env, r) {
-  if (!r || r.source !== "tng") return null;
+async function shotTwin(env, r) {
+  const cfg = r && SHOT_TWIN[r.source];
+  if (!cfg) return null;
   const t = Date.parse(r.ts); if (!Number.isFinite(t)) return null;
-  const isShot = String(r.hash || "").startsWith("tng:shot:");
-  const sg = (ms) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 19) + "+08:00";   // TnG 的 ts 一律存 +08:00，字串可直接比大小
+  const isSucc = cfg.isSucc(String(r.hash || ""));
+  const sg = (ms) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 19) + "+08:00";   // TnG / Maybank 的 ts 一律存 +08:00，字串可直接比大小
   try {
     const res = await env.DB.prepare(
-      "SELECT ts, amount, currency, merchant, hash, source, raw FROM expenses WHERE source='tng' AND ts>=? AND ts<=?"
-    ).bind(sg(t - TNG_TWIN_MS), sg(t + TNG_TWIN_MS)).all();
+      "SELECT ts, amount, currency, merchant, hash, source, raw FROM expenses WHERE source=? AND ts>=? AND ts<=?"
+    ).bind(r.source, sg(t - TNG_TWIN_MS), sg(t + TNG_TWIN_MS)).all();
     for (const o of (res && res.results) || []) {
       /* SQL 只是粗筛；下面每个条件在 JS 里再验一次（不靠 SQL 的字串比较、也不怕时区写法不同） */
-      if (o.source && o.source !== "tng") continue;
+      if (o.source && o.source !== r.source) continue;
       if (!o.hash) continue;
-      if (o.hash === r.hash) return o;   // 同一张（或 QR 成功页 / QR 详情页 —— 两页都没 UUID，时间+金额指纹天然一样）
+      if (o.hash === r.hash) return o;   // 同一张（或 TnG QR 成功页 / QR 详情页 —— 两页都没 UUID，时间+金额指纹天然一样）
       if ((o.currency || "MYR") !== (r.currency || "MYR")) continue;
       if (Math.abs(Number(o.amount) - Number(r.amount)) > 0.005) continue;
       const ot = Date.parse(o.ts); if (!Number.isFinite(ot) || Math.abs(ot - t) > TNG_TWIN_MS) continue;
-      if (String(o.hash).startsWith("tng:shot:") === isShot) continue;   // 同一种页面、指纹不同 = 真的两笔
-      if (tngNameClash(tngOrigName(o.raw), r.merchant)) continue;      // v10.41 两边都读到真名字、而且明显不同家 → 不是同一笔
+      if (cfg.isSucc(String(o.hash)) === isSucc) continue;              // 同一种页面、指纹不同 = 真的两笔
+      if (shotNameClash(shotOrigName(o.raw), r.merchant)) continue;    // v10.41 两边都读到真名字、而且明显不同家 → 不是同一笔
       return o;
     }
-  } catch (e) { console.log("tng twin:", e.message); }
+  } catch (e) { console.log("shot twin:", e.message); }
   return null;
 }
 async function skipNote(env, r) {
@@ -4981,21 +5026,22 @@ async function ingestRaw(env, raw, from, subject, opts) {
   const savedRows = [];
   const notes = [];                   // v10.12 没记成的每一笔，各自写一句为什么
   for (const r of rows) {
-    /* v10.40 TnG「同一笔、不同页面」：付款成功页 + 事后的交易详情页 → 只算一笔（见 tngTwin）。
+    /* v10.40 TnG / Maybank「同一笔、不同页面」：付款成功页 + 事后的交易详情页 → 只算一笔（见 shotTwin）。
        跳过时把这条收件箱记录的指纹改成那一笔的指纹，删账时才会连这张截图的记录一起清掉。 */
-    const twin = await tngTwin(env, r);
+    const twin = await shotTwin(env, r);
     if (twin) {
+      const lbl = (SHOT_TWIN[r.source] || {}).label || "";
       /* v10.41 不只是跳过，顺手「补强」那一笔：先截的那张没读到商家（只剩通用名 TnG Transfer），
          这张读到了 → 把名字补上。只在原本是通用名时才补 —— 你改过的名字绝不动。 */
       let filled = "";
-      if (tngGeneric(twin.merchant) && !tngGeneric(r.merchant)) {
+      if (shotGeneric(twin.merchant) && !shotGeneric(r.merchant)) {
         try {
           await env.DB.prepare("UPDATE expenses SET merchant=?, raw=? WHERE hash=?")
-            .bind(r.merchant, String(twin.raw || "TnG shot").replace(/ · .*$/, "") + " · " + r.merchant, twin.hash).run();
+            .bind(r.merchant, String(twin.raw || (lbl + " shot")).replace(/ · .*$/, "") + " · " + r.merchant, twin.hash).run();
           filled = ` · 补上商家名「${r.merchant}」`;
         } catch (e) { console.log("tng fill merchant:", e.message); }
       }
-      notes.push(`↩︎ ${r.currency} ${Number(r.amount).toFixed(2)} 没再记：同一笔 TnG 已经记过（${String(twin.ts).slice(5, 16).replace("T", " ")} · ${twin.merchant || "?"}）${filled}`);
+      notes.push(`↩︎ ${r.currency} ${Number(r.amount).toFixed(2)} 没再记：同一笔 ${lbl} 已经记过（${String(twin.ts).slice(5, 16).replace("T", " ")} · ${twin.merchant || "?"}）${filled}`);
       r.hash = twin.hash;
       continue;
     }
