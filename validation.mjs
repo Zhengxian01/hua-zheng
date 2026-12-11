@@ -2639,7 +2639,8 @@ async function suiteFullPipeline(W) {
       : bad(`hero 本月支出错了：应 S$${expSum.toFixed(2)}（只支出），实得 ${hero.spend}`, `若≈S$${(expSum + incSum).toFixed(2)} 就是收入被当支出加了（IMG_6964 那个坑）`);
     (Math.abs(num(hero.income) - incSum) < 0.01) ? ok(`hero 收入＝S$${incSum.toFixed(2)}`, hero.income) : bad(`hero 收入错了：应 S$${incSum.toFixed(2)}，实得 ${hero.income}`);
     (Math.abs(num(hero.bal) - (incSum - expSum)) < 0.01) ? ok(`hero 结余＝收入-支出＝S$${(incSum - expSum).toFixed(2)}`, hero.bal) : bad(`hero 结余错了：应 S$${(incSum - expSum).toFixed(2)}，实得 ${hero.bal}`);
-    (num(hero.cnt) === EMAILS.length) ? ok(`hero 笔数＝${EMAILS.length}`, hero.cnt) : bad(`hero 笔数错了：应 ${EMAILS.length}，实得 ${hero.cnt}`);
+    { const expN = EMAILS.filter(e => e[2] === 'expense').length;   // v11.60 hero 笔数只数支出（收入 / 退款不算一笔花费）
+      (num(hero.cnt) === expN) ? ok(`hero 笔数＝只数支出 ${expN} 笔（收入不算）`, hero.cnt) : bad(`hero 笔数错了：应 ${expN}（只数支出），实得 ${hero.cnt}`); }
   } catch (e) {
     bad('§F 显示层炸了', String(e && e.message || e).slice(0, 120));
   } finally {
@@ -3258,6 +3259,63 @@ async function suiteEdit() {
       await pg.locator('.thsw, .themesw, [data-th]').first().tap().catch(() => {}); await pg.waitForTimeout(500);
       (settings.length > 0) ? ok('设置换主题 → /api/settings 有存', `${settings.length} 次`) : bad('换主题没触发 /api/settings 保存');
     } else ok('设置页主题按钮选择器没命中（跳过这条，非硬伤）');
+
+    // 5) v11.60 守卫：花费口径统一 = 支出 − 退款抵扣。首页大数字 / 笔数 / 本月速览 / 明细汇总 / 按商家 / 按付款方式 / 分类 /
+    //    每天加总 / 月历 / 日页 / 报表 / 半年趋势 全部同一个数。假资料（不放真实交易）：同名商家退款、没同名商家的退款（扣成负数）、
+    //    只有退款的那天、不同付款方式、一笔一般收入（不能混进花费）。
+    const netG = await pg.evaluate(() => {
+      const keepD = DATA, keepV = viewMonth, keepCAT = JSON.parse(JSON.stringify(CAT));
+      try {
+        const ex = Object.keys(CAT), fK = ex[0], sK = ex[1], nK = ex[2];   // 三个支出分类：nK 只有退款 → 负数
+        let id = 9000; const R = (d, m, a, c, pay, o) => ({ id: id++, ts: `2025-${d}T12:00:00+08:00`, amount: a, currency: 'SGD', merchant: m, type: o ? 'income' : 'expense', offset: o ? 1 : 0, category: c, card_last4: pay, source: 'manual' });
+        DATA = [R('03-02', 'Kopi A', 10, fK, 'PayLah'), R('03-02', 'Kopi A ', 6, fK, 'PayLah'), R('03-02', 'Kopi A', 4, fK, 'PayLah', 1),
+          R('03-05', 'Shop B', 50, sK, '1234'), R('03-07', 'Friend C', 8, nK, null, 1), R('03-09', 'Shop B', 3, sK, '1234', 1),
+          R('03-10', 'Rice D', 12.5, fK, null), { id: 9100, ts: '2025-03-10T09:00:00+08:00', amount: 1000, currency: 'SGD', merchant: 'Salary', type: 'income', offset: 0, category: 'salary', card_last4: null, source: 'manual' },
+          R('02-03', 'Kopi A', 20, fK, 'PayLah'), R('02-04', 'Kopi A', 5, fK, 'PayLah', 1)];
+        viewMonth = new Date(2025, 2, 1);
+        let gl = document.getElementById('dvGlance'), made = false; if (!gl) { gl = document.createElement('div'); gl.id = 'dvGlance'; gl.hidden = true; document.body.appendChild(gl); made = true; }
+        buildAll(); buildInsights();
+        const num = t => { const m = String(t).replace(/,/g, '').match(/([−-])?\s*S?\$?\s*([0-9]+(?:\.[0-9]+)?)/); return m ? (m[1] ? -1 : 1) * parseFloat(m[2]) : NaN; };
+        const r2 = x => Math.round(x * 100) / 100, sum = a => r2(a.reduce((t, x) => t + x, 0));
+        const o = {};
+        o.hero = r2(_heroPrev); o.cnt = +document.getElementById('tCount').textContent;
+        o.glance = gl.textContent.replace(/\s+/g, ' '); o.dtSum = document.getElementById('dtSum').textContent.replace(/\s+/g, ' ');
+        const mer = [...document.querySelectorAll('#merchList .merchrow')]; o.merch = sum(mer.map(r => num(r.querySelector('.mmv').textContent)));
+        o.merchLast = mer.length ? [mer[mer.length - 1].querySelector('.mmn').textContent, num(mer[mer.length - 1].querySelector('.mmv').textContent), mer[mer.length - 1].classList.contains('neg')] : null;
+        o.kopi = (mer.find(r => r.querySelector('.mmn').textContent === 'Kopi A') || { textContent: '' }).textContent;
+        o.card = sum([...document.querySelectorAll('#dvCard .cardrow .cv2')].map(e => num(e.textContent)));
+        const cats = [...document.querySelectorAll('#cats .catrow')]; o.cats = sum(cats.map(r => num(r.querySelector('.cm').textContent)));
+        o.catLast = cats.length ? [cats[cats.length - 1].dataset.cat === nK, num(cats[cats.length - 1].querySelector('.cm').textContent), cats[cats.length - 1].classList.contains('neg')] : null;
+        const dm = daySumMap(); o.days = sum(Object.keys(dm).filter(k => k.startsWith('2025-03')).map(k => dm[k]));
+        const c9 = document.querySelector('#cal .cal-c[data-day="2025-03-09"] .ce'), c10 = document.querySelector('#cal .cal-c[data-day="2025-03-10"] .cin');
+        o.cal9 = c9 ? [c9.textContent, c9.classList.contains('ref')] : null; o.cal10 = c10 ? c10.textContent : null;
+        buildDayPage('2025-03-02'); o.day2 = (document.querySelector('#dpBody .dp-donut') || { textContent: '' }).textContent.replace(/\s+/g, ' ');
+        o.peek2 = dayPeekMoney('2025-03-02').includes('S$12.00');
+        buildReport(); const tbs = document.querySelectorAll('#reportBody .rp-tb');
+        o.rep = [...tbs].slice(0, 2).map(tb => sum([...tb.querySelectorAll('tr')].slice(1).map(tr => num(tr.children[1].textContent))));
+        o.repSum = document.querySelector('#reportBody .rp-sum').textContent.replace(/\s+/g, ' ');
+        const nf = r => (r.type === 'income' && r.offset ? -1 : 1) * sgdOf(r); o.trend = sum(monthsIn(new Date(2025, 2, 1)).map(nf)); o.trendPrev = sum(monthsIn(new Date(2025, 1, 1)).map(nf));
+        o.chip = document.getElementById('heroChip').textContent;
+        if (made) gl.remove();
+        return o;
+      } finally { DATA = keepD; viewMonth = keepV; CAT = keepCAT; buildAll(); }
+    });
+    {
+      const W = 63.5, g = netG;   // 10 + 6 − 4 + 50 − 8 − 3 + 12.5（工资 1000 不算）；2 月 20 − 5 = 15
+      const eq = [['首页大数字', g.hero], ['按商家加总', g.merch], ['按付款方式加总', g.card], ['分类加总', g.cats], ['每天加总', g.days], ['报表·分类', g.rep[0]], ['报表·付款方式', g.rep[1]], ['半年趋势/monthsIn', g.trend]];
+      const off = eq.filter(([, v]) => Math.abs(v - W) > 0.005);
+      !off.length ? ok(`花费口径统一：首页 / 按商家 / 按付款方式 / 分类 / 每天 / 报表 / 趋势 全部 = S$${W}（支出 − 退款，工资不算）`)
+        : bad('花费口径不一致（有地方没扣退款或把收入算进来）', off.map(([n, v]) => `${n}=${v}`).join(' · '));
+      (g.cnt === 4 && g.glance.includes('本月共S$63.50 · 4 笔') && g.dtSum.includes('63.50') && g.dtSum.includes('4 笔') && g.repSum.includes('笔数4'))
+        ? ok('笔数只数支出 4 笔；本月速览「本月共」/ 明细汇总 / 报表都 = S$63.50') : bad('本月速览 / 明细汇总 / 笔数 口径不对', `cnt=${g.cnt} · ${g.glance.slice(0, 60)} · ${g.dtSum} · ${g.repSum}`);
+      (g.trendPrev === 15 && g.glance.includes('↑ 323%') && g.chip.includes('+323%') && g.dtSum.includes('↑323%'))
+        ? ok('比上月也扣退款：63.50 vs 15.00 → ↑323%（速览 / 首页胶囊 / 明细汇总一致）') : bad('比上月没扣退款', `prev=${g.trendPrev} · ${g.chip} · ${g.dtSum}`);
+      (g.merchLast && g.merchLast[0] === 'Friend C' && g.merchLast[1] === -8 && g.merchLast[2] && g.kopi.includes('2笔') && g.kopi.includes('12.00'))
+        ? ok('按商家：同名退款扣进 Kopi A（16−4=12，2 笔）；没对上商家的退款 Friend C −8 列最底、灰字') : bad('按商家退款处理不对', `${JSON.stringify(g.merchLast)} · ${g.kopi}`);
+      (g.catLast && g.catLast[0] && g.catLast[1] === -8 && g.catLast[2]) ? ok('分类：只有退款的分类显示 −8.00，排最底、灰字') : bad('负数分类没列出来', JSON.stringify(g.catLast));
+      (g.cal9 && g.cal9[0] === '+3' && g.cal9[1] && g.cal10 === '+1.0k' && g.day2.includes('12.00') && !g.day2.includes('当天收入') && g.peek2)
+        ? ok('月历 / 日页：只有退款那天显示绿色「+3」；收入不含退款（3/10 只有工资 +1.0k）；3/2 当天 = 16 − 4 = 12') : bad('每天口径不对', `${JSON.stringify(g.cal9)} · ${g.cal10} · ${g.day2} · peek=${g.peek2}`);
+    }
 
     errs.length ? bad(`过程有 ${errs.length} 条报错`, errs.slice(0, 4).join('\n     ')) : ok('全程 0 报错');
   } catch (e) {
