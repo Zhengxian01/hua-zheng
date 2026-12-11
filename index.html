@@ -3143,7 +3143,7 @@ function cpfRatioFor(age){const a=(age==null||!isFinite(age))?30:age;for(const[c
 function cpfAllocTotal(total,age){const r=cpfRatioFor(age),tc=Math.round(total*100);const ma=Math.floor(tc*r.ma+1e-6),sa=Math.floor(tc*r.sa+1e-6);return {oa:(tc-ma-sa)/100,sa:sa/100,ma:ma/100};}   // MA、SA 舍去到分，OA 拿剩下（对过 CPF 实际入账：396 → OA 246.20 / SA 64.19 / MA 85.61）
 /* intCredited：已经自动补过利息的【最后一个年份】。每年过完，那年的利息在次年 1 月入；
    app 一开就检查有没有该补的、自动补上（automation）。首次设置认定当前余额已含到去年利息。 */
-function defaultCpf(){return {on:false,hidden:false,open:{oa:0,sa:0,ma:0},status:'citizen',prStart:'',birthYear:0,ceiling:8000,intCredited:0,salaryFrom:'',payShift:true,creditDay:14,entries:[]};}
+function defaultCpf(){return {on:false,hidden:false,open:{oa:0,sa:0,ma:0},status:'citizen',prStart:'',birthYear:0,ceiling:8000,intCredited:0,salaryFrom:'',payShift:true,creditDay:14,shf:'cdac',entries:[]};}
 let CPF=defaultCpf();
 function cpfNum(v,d){const x=parseFloat(v);return isFinite(x)&&x>=0?x:d;}
 function cpfNumS(v,d){const x=parseFloat(v);return isFinite(x)?x:d;}   /* 允许负数：对账/校准那笔差额可能是负的（之前记多了） */
@@ -3161,6 +3161,7 @@ function normCpf(c){
   if(typeof c.salaryFrom==='string'&&/^\d{4}-\d{2}$/.test(c.salaryFrom))n.salaryFrom=c.salaryFrom;   // 工资起记月：这个月之前的工资当作已在期初余额里，不自动记（避免重复加）
   n.payShift=c.payShift!==false;   // v11.55 工资的 CPF 下个月才进账（新加坡默认：M 月工资 → M+1 月 14 号前进）；默认开，可关
   n.creditDay=Math.min(Math.max(Math.round(cpfNum(c.creditDay,14))||14,1),28);   // 下个月几号进账（1–28）
+  n.shf=c.shf==='none'?'none':'cdac';   // 自助基金（每月从工资扣）：CDAC（华人公民/PR）默认 · 'none' = 不扣
   if(Array.isArray(c.entries))n.entries=c.entries.filter(e=>e&&e.month).map(e=>{
     const k=e.kind==='topup'?'topup':e.kind==='adjust'?'adjust':e.kind==='interest'?'interest':'salary';
     const num=k==='adjust'?cpfNumS:cpfNum;   // 对账那笔差额可以是负数
@@ -3279,25 +3280,33 @@ function cpfContrib(ow,aw,monthStr){
   const total=Math.floor(tw*r.total/100+0.5+CPF_EPS);                 // ① 四舍五入到元
   const emp=Math.min(Math.floor(tw*r.emp/100+CPF_EPS),total);         // ② 雇员：分舍去
   const al=cpfAllocTotal(total,r.age);                                 // ④ MA → SA → OA 拿剩下
-  return {oa:al.oa,sa:al.sa,ma:al.ma,total,empAmt:emp,emprAmt:total-emp,rate:r};
+  return {oa:al.oa,sa:al.sa,ma:al.ma,total,empAmt:emp,emprAmt:total-emp,shf:cpfShf(o+a),rate:r};
 }
-/* 到手工资（银行进账，已扣雇员 CPF）→ 倒推基本工资：到手 = 基本 + 奖金 − 雇员份额（雇员份额舍去到元）。
+/* 到手工资（银行进账，已扣雇员 CPF + CDAC）→ 倒推基本工资：到手 = 基本 + 奖金 − 雇员份额（舍去到元）− CDAC。
    因为雇员份额是「舍去到元」，同一个到手可能对应两个相差 1 元的基本（例：到手 3520 → 4399 或 4400 都对），
    这时取最接近「到手 ÷ (1−雇员%)」的那个（= 4400）。aw = 同月一起进账的奖金（不填 = 0）。 */
+/* 自助基金（CDAC）：按当月总工资（基本+奖金，不套 CPF 上限）从工资里扣，跟 CPF 雇员份额一起扣。
+   对过实际：基本 4400、PR 第1年 → 4400 − 雇员 220 − CDAC 1.50 = 到手 4178.50。 */
+const CDAC_TBL=[[2000,0.5],[3500,1],[5000,1.5],[7500,2],[Infinity,3]];
+function cpfShf(totalWage){const w=Math.max(cpfNum(totalWage,0),0);if(CPF.shf==='none'||w<=0)return 0;for(const[cap,f]of CDAC_TBL)if(w<=cap+CPF_EPS)return f;return 0;}
 function cpfGrossFromNet(net,monthStr,aw){
   const n=Math.max(cpfNum(net,0),0),a=Math.max(cpfNum(aw,0),0),e=cpfRatesFor(monthStr||cpfCurMonth()).emp/100,ceil=CPF.ceiling,rd=x=>Math.round(x*100)/100;
-  if(!e)return rd(Math.max(n-a,0));
-  const empOf=ow=>Math.floor((Math.min(ow,ceil)+a)*e+CPF_EPS);
-  const cap=n-a+empOf(ceil);                       // 超过上限：雇员只扣到上限那部分（固定数）
-  if(cap>ceil)return rd(cap);
-  const want=n/(1-e)-a;                             // 不舍去时的连续解
-  let best=null;
-  for(let k=Math.floor(want*e)-2;k<=Math.floor(want*e)+2;k++){
-    const ow=rd(n-a+k);
-    if(ow<0||ow>ceil||empOf(ow)!==k)continue;       // 这个基本算出来的雇员份额要刚好是 k
-    if(best===null||Math.abs(ow-want)<Math.abs(best-want)-CPF_EPS||(Math.abs(Math.abs(ow-want)-Math.abs(best-want))<=CPF_EPS&&ow>best))best=ow;
+  const empOf=ow=>e?Math.floor((Math.min(ow,ceil)+a)*e+CPF_EPS):0;
+  const funds=CPF.shf==='none'?[0]:[...new Set(CDAC_TBL.map(x=>x[1]))];
+  let best=null,bestD=Infinity;
+  const consider=(ow,want)=>{const d=Math.abs(ow-want);if(best===null||d<bestD-CPF_EPS||(Math.abs(d-bestD)<=CPF_EPS&&ow>best)){best=ow;bestD=d;}};
+  for(const f of funds){                            // 到手 = 基本 + 奖金 − 雇员份额 − 自助基金(f)
+    const nn=n+f;
+    const cap=rd(nn-a+empOf(ceil));                  // 超过上限：雇员只扣到上限那部分（固定数）
+    if(cap>ceil){if(cpfShf(cap+a)===f)consider(cap,cap);continue;}
+    const want=nn/(1-e)-a;                          // 不舍去时的连续解
+    for(let k=Math.floor(want*e)-2;k<=Math.floor(want*e)+2;k++){
+      const ow=rd(nn-a+k);
+      if(ow<0||ow>ceil||empOf(ow)!==k||cpfShf(ow+a)!==f)continue;   // 雇员份额、自助基金都要刚好对上
+      consider(ow,want);
+    }
   }
-  return best!==null?best:rd(Math.max(want,0));
+  return best!==null?best:rd(Math.max(n/(1-e)-a,0));
 }
 function cpfSplit(gross,monthStr){   // 基本工资(gross) → 各账户当月供款（工资超上限只算到上限）
   const g=Math.max(cpfNum(gross,0),0),c=cpfContrib(g,0,monthStr);
@@ -8696,6 +8705,11 @@ function openCpfMod(mode,id){
       <div class="cpf-statrow" id="cpfStat">${Object.entries(CPF_STATUS).map(([k,v])=>`<button class="cpf-stat${k===CPF.status?' on':''}" data-stat="${k}">${esc(v.n)}</button>`).join('')}</div>
       <div class="cpf-inrow" id="cpfPrRow" ${CPF.status==='citizen'?'hidden':''}><label>拿 PR 年月<small>算第几年</small></label><input class="cpf-in" type="month" id="cpfPrStartS" value="${CPF.prStart||''}"></div>
       <div class="cpf-splitprev" id="cpfRatePrev"></div>
+      <div class="cpf-note" style="margin:12px 0 6px;font-weight:700;color:var(--ink)">工资还扣 CDAC 吗<small style="font-weight:600;color:var(--muted);margin-left:5px">到手倒推基本工资要用</small></div>
+      <div class="cpf-statrow" id="cpfShfMode">
+        <button class="cpf-stat${CPF.shf!=='none'?' on':''}" data-shf="cdac">有扣 CDAC<small style="display:block;font-size:9px;opacity:.7">4400 扣 1.50</small></button>
+        <button class="cpf-stat${CPF.shf==='none'?' on':''}" data-shf="none">没有扣<small style="display:block;font-size:9px;opacity:.7">只扣 CPF</small></button>
+      </div>
       <div class="cpf-inrow" style="margin-top:12px"><label>工资上限<small>超过只算到这</small></label><input class="cpf-in" type="number" inputmode="decimal" id="cpfCeil" value="${CPF.ceiling}"></div>
       <div class="cpf-note" style="margin:10px 0 6px;font-weight:700;color:var(--ink)">期初余额（起点，可改）</div>
       ${CPF_ACCTS.map(([k,n,d])=>`<div class="cpf-inrow"><label>${n}<small>${d.split(' · ')[0]}</small></label><input class="cpf-in" type="number" inputmode="decimal" id="cpfOpenS_${k}" value="${CPF.open[k]||''}" placeholder="0.00"></div>`).join('')}
@@ -8719,6 +8733,7 @@ function openCpfMod(mode,id){
     document.getElementById('cpfStat').addEventListener('click',ev=>{const b=ev.target.closest('[data-stat]');if(!b)return;[...ev.currentTarget.children].forEach(x=>x.classList.toggle('on',x===b));applyStat();});
     document.getElementById('cpfBirthS').addEventListener('input',applyStat);
     document.getElementById('cpfPrStartS').addEventListener('input',applyStat);
+    document.getElementById('cpfShfMode').addEventListener('click',ev=>{const b=ev.target.closest('[data-shf]');if(!b)return;[...ev.currentTarget.children].forEach(x=>x.classList.toggle('on',x===b));});
     cpfRenderRatePrev();
     /* 工资起记：从某月起 / 全部都算 —— 折在设置里（不常改），存的时候在下面 settings 分支读回 */
     let salMode=CPF.salaryFrom?'from':'all';
@@ -8898,13 +8913,13 @@ function openCpfMod(mode,id){
       const basic=wageNet?cpfGrossFromNet(raw,monthEl.value,combined?bonus:0):raw;   // 到手 → 倒推基本
       gross.dataset.basic=basic;   // 存的是基本工资，不是到手
       const c=cpfContrib(basic,bonus,monthEl.value),sp={rate:c.rate,capped:basic>CPF.ceiling};
-      const tot={oa:c.oa,sa:c.sa,ma:c.ma,total:c.total,emp:c.empAmt,empr:c.emprAmt};
+      const tot={oa:c.oa,sa:c.sa,ma:c.ma,total:c.total,emp:c.empAmt,empr:c.emprAmt,shf:c.shf};
       CPF_ACCTS.forEach(([k])=>{const f=document.getElementById('cpfE_'+k);if(f)f.value=tot[k]?tot[k]:'';});   /* 原样数字，别用 cpfFmt（逗号会被 number 输入框判无效→变空→存成0） */
       const idn=sp.rate.prYear<3&&CPF.status!=='citizen'?`PR 第${sp.rate.prYear}年 · `:'';
       if(raw>0||bonus>0){
         const back=wageNet&&raw>0?(combined?`到手 S$${cpfFmt(raw)}（含奖金）→ 工资那部分 → <b>基本工资 S$${cpfFmt(basic)}</b>（倒推）<br>`:`到手 S$${cpfFmt(raw)} → <b>基本工资 S$${cpfFmt(basic)}</b>（倒推）<br>`):'';
         const bl=bonus>0?` · 含奖金 S$${cpfFmt(bonus)}`:'';
-        document.getElementById('cpfPrev').innerHTML=`${back}你出(雇员) <b>S$${cpfFmt(tot.emp)}</b> · 公司出(雇主) <b>S$${cpfFmt(tot.empr)}</b>${bl}<br>共进 CPF <b>+S$${cpfFmt(tot.total)}</b> → OA <b>${cpfFmt(tot.oa)}</b>/SA <b>${cpfFmt(tot.sa)}</b>/MA <b>${cpfFmt(tot.ma)}</b><br><span style="color:var(--muted)">${idn}合计 ${sp.rate.total}%${sp.capped?` · 工资超上限，只算到 S$${cpfFmt(CPF.ceiling)}`:''}</span>`;
+        document.getElementById('cpfPrev').innerHTML=`${back}你出(雇员) <b>S$${cpfFmt(tot.emp)}</b>${tot.shf?` · CDAC S$${cpfFmt(tot.shf)}`:''} · 公司出(雇主) <b>S$${cpfFmt(tot.empr)}</b>${bl}<br>共进 CPF <b>+S$${cpfFmt(tot.total)}</b> → OA <b>${cpfFmt(tot.oa)}</b>/SA <b>${cpfFmt(tot.sa)}</b>/MA <b>${cpfFmt(tot.ma)}</b><br><span style="color:var(--muted)">${idn}合计 ${sp.rate.total}%${sp.capped?` · 工资超上限，只算到 S$${cpfFmt(CPF.ceiling)}`:''}</span>`;
       }else document.getElementById('cpfPrev').innerHTML='填工资 → 按你的年龄 / 身份自动拆';
     };
     document.getElementById('cpfWageMode').addEventListener('click',ev=>{const b=ev.target.closest('[data-wm]');if(!b)return;wageNet=(b.dataset.wm==='net');[...ev.currentTarget.children].forEach(x=>x.classList.toggle('on',x===b));
@@ -8932,6 +8947,7 @@ document.getElementById('cpfModSave').onclick=()=>{
     if(CPF.status==='citizen')CPF.prStart='';else if(/^\d{4}-\d{2}$/.test(gv('cpfPrStartS')||''))CPF.prStart=gv('cpfPrStartS');
     CPF.ceiling=cpfNum(gv('cpfCeil'),8000)||8000;
     CPF_ACCTS.forEach(([k])=>{const el=document.getElementById('cpfOpenS_'+k);if(el)CPF.open[k]=cpfNum(el.value,0);});
+    const shfBtn=document.querySelector('#cpfShfMode .cpf-stat.on');if(shfBtn)CPF.shf=shfBtn.dataset.shf==='none'?'none':'cdac';   // CDAC 有没有扣 → 下面 cpfSyncFromSalary 会重算
     const pmBtn=document.querySelector('#cpfPayMode .cpf-stat.on');if(pmBtn)CPF.payShift=(pmBtn.dataset.ps==='next');   // CPF 进账时机
     CPF.creditDay=Math.min(Math.max(Math.round(cpfNum(gv('cpfCredDay'),14))||14,1),28);
     const salBtn=document.querySelector('#cpfSalMode .cpf-stat.on');   // 工资起记月

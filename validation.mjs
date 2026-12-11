@@ -2816,13 +2816,13 @@ async function suiteEdit() {
       // 自己升级：同一个拿证日期，明年（2027-09 → 15 个月）自动变第2年 24%
       const pr2 = await pg.evaluate(() => { CPF.status = 'pr'; CPF.prStart = '2026-06'; const s = cpfSplit(6000, '2027-09'); CPF.status = 'citizen'; CPF.prStart = ''; return s; });
       (pr2.rate.prYear === 2 && Math.abs(pr2.total - 1440) < 0.02) ? ok('CPF 同一拿证日 → 明年自动升第2年 24% = 1440（不用手动改）') : bad('CPF PR 年资没自动升级', JSON.stringify(pr2));
-      // 到手工资倒推基本 + 雇员/雇主拆（用来核公司的%）：公民全额 雇员20% → 到手4100 = 基本5125
-      const nb = await pg.evaluate(() => { const g = cpfGrossFromNet(4100, '2026-09'); const s = cpfSplit(g, '2026-09'); return { g, emp: s.empAmt, empr: s.emprAmt, total: s.total, er: s.rate.emp, err: s.rate.empr }; });
+      // 到手工资倒推基本 + 雇员/雇主拆（用来核公司的%）：公民全额 雇员20% → 到手4100 = 基本5125（设成「没有扣 CDAC」）
+      const nb = await pg.evaluate(() => { const sv = CPF.shf; CPF.shf = 'none'; const g = cpfGrossFromNet(4100, '2026-09'); CPF.shf = sv; const s = cpfSplit(g, '2026-09'); return { g, emp: s.empAmt, empr: s.emprAmt, total: s.total, er: s.rate.emp, err: s.rate.empr }; });
       // v11.06 官方 CPF 算法（使用者回报「差几分」）：基本 4400 → 到手 3520 → 倒推回 4400 → 总 1628 → MA 351.97 / SA 263.89 / OA 1012.14（MA、SA 舍去到分；PR1 396 → 246.20/64.19/85.61 对过实际入账）
       const off = await pg.evaluate(() => {
         const keep = JSON.parse(JSON.stringify(CPF)); const out = {};
-        const run = (st) => { CPF = normCpf({ ...keep, ...st }); CPF.birthYear = 2001; const c = cpfContrib(4400, 0, '2026-10'); const net = 4400 - c.empAmt; return { net, back: cpfGrossFromNet(net, '2026-10'), total: c.total, emp: c.empAmt, oa: c.oa, sa: c.sa, ma: c.ma }; };
-        out.cit = run({ status: 'citizen', prStart: '' }); out.pr1 = run({ status: 'pr', prStart: '2026-01' }); out.pr2 = run({ status: 'pr', prStart: '2025-03' });
+        const run = (st) => { CPF = normCpf({ ...keep, ...st }); CPF.birthYear = 2001; const c = cpfContrib(4400, 0, '2026-10'); const net = Math.round((4400 - c.empAmt - c.shf) * 100) / 100; return { net, shf: c.shf, back: cpfGrossFromNet(net, '2026-10'), total: c.total, emp: c.empAmt, oa: c.oa, sa: c.sa, ma: c.ma }; };
+        out.cit = run({ status: 'citizen', prStart: '' }); out.pr1 = run({ status: 'pr', prStart: '2026-02' }); out.yr2 = run({ status: 'pr', prStart: '2026-02' }); { const c = cpfContrib(4400, 0, '2027-02'); out.yr2 = { net: Math.round((4400 - c.empAmt - c.shf) * 100) / 100, back: cpfGrossFromNet(4178.5, '2026-10'), back2: cpfGrossFromNet(Math.round((4400 - c.empAmt - c.shf) * 100) / 100, '2027-02') }; } out.none = run({ status: 'pr', prStart: '2026-02', shf: 'none' }); out.pr2 = run({ status: 'pr', prStart: '2025-03' });
         CPF = normCpf({ ...keep, status: 'citizen', prStart: '' }); CPF.birthYear = 2001;
         out.half = cpfContrib(4779.72, 0, '2026-10').total;        // 1768.4964 → 1768（不到 50 分舍去，不能先变 1768.50 再进位）
         out.up = cpfContrib(4400.5, 0, '2026-10').total;           // 1628.185 → 1628；4401.36×0.37=1628.5032 → 1629
@@ -2833,8 +2833,8 @@ async function suiteEdit() {
         CPF = keep; return out;
       });
       const offOk = (o, net, tot, emp, oa, sa, ma) => o.net === net && o.back === 4400 && o.total === tot && o.emp === emp && Math.abs(o.oa - oa) < 0.001 && Math.abs(o.sa - sa) < 0.001 && Math.abs(o.ma - ma) < 0.001;
-      (offOk(off.cit, 3520, 1628, 880, 1012.14, 263.89, 351.97) && offOk(off.pr1, 4180, 396, 220, 246.20, 64.19, 85.61) && offOk(off.pr2, 3740, 1056, 660, 656.53, 171.17, 228.30))
-        ? ok('CPF 官方算法：基本 4400 → 公民 OA1012.14/SA263.89/MA351.97 · PR1 246.20/64.19/85.61（=使用者 CPF 实际入账）· PR2 656.53/171.17/228.30，到手倒推回 4400')
+      (offOk(off.cit, 3518.5, 1628, 880, 1012.14, 263.89, 351.97) && offOk(off.pr1, 4178.5, 396, 220, 246.20, 64.19, 85.61) && offOk(off.pr2, 3738.5, 1056, 660, 656.53, 171.17, 228.30) && offOk(off.none, 4180, 396, 220, 246.20, 64.19, 85.61) && off.pr1.shf === 1.5 && off.yr2.back === 4400 && off.yr2.net === 3738.5 && off.yr2.back2 === 4400)
+        ? ok('CPF 官方算法 + CDAC：基本 4400 → PR1 到手 4178.50（扣 CPF 220 + CDAC 1.50，=使用者实际进账）→ 倒推回 4400 → 246.20/64.19/85.61（=CPF 实际入账）· 公民 3518.50 → 1012.14/263.89/351.97 · PR2 3738.50 → 656.53/171.17/228.30 · 2027-02 自动变第2年 · 没扣 CDAC 时 4180 也回 4400')
         : bad('CPF 官方算法（4400 那组）不对', JSON.stringify(off));
       (off.half === 1768 && off.up === 1628 && off.up2 === 1629 && off.empFloor === 880 && off.combined.comb === 1998)
         ? ok('CPF 官方四舍五入：总额到元（1768.4964→1768、1628.5032→1629）· 雇员舍去到元（880.998→880）· 同月工资+奖金合起来算', JSON.stringify(off.combined))
@@ -2939,7 +2939,7 @@ async function suiteEdit() {
       (parsedJunk.oa === null && parsedJunk.sa === null && parsedJunk.ma === null) ? ok('CPF 截图解析：读不到数字 → 三个都 null（不乱填）') : bad('CPF 截图垃圾输入没挡住', JSON.stringify(parsedJunk));
       // 2p) v11.52 工资 ↔ CPF 全自动联动：主列表工资收入 → 自动建 srcId 联动供款；改/删/换分类 → 跟着更/删；手动条不碰
       const linkCreate = await pg.evaluate(() => {
-        CPF = normCpf({ open: { oa: 0, sa: 0, ma: 0 }, status: 'citizen', birthYear: 1994, payShift: false, entries: [{ id: 'm1', month: '2026-07', kind: 'salary', gross: 4400, oa: 1012, sa: 264, ma: 352, ts: 1 }] }); CPF.on = true;
+        CPF = normCpf({ open: { oa: 0, sa: 0, ma: 0 }, status: 'citizen', birthYear: 1994, payShift: false, shf: 'none', entries: [{ id: 'm1', month: '2026-07', kind: 'salary', gross: 4400, oa: 1012, sa: 264, ma: 352, ts: 1 }] }); CPF.on = true;
         const keep = DATA.slice(); DATA = [{ id: 555, ts: '2026-09-01T10:00:00+08:00', amount: 4100, currency: 'SGD', type: 'income', category: 'salary', merchant: 'Sal' }];
         cpfSyncFromSalary(); const e = CPF.entries.find(x => x.kind === 'salary' && x.auto); window.__keepDATA = keep;
         return e ? { srcId: e.srcId, month: e.month, gross: Math.round(e.gross), total: Math.round((e.oa + e.sa + e.ma) * 100) / 100, manualUntouched: !!CPF.entries.find(x => x.id === 'm1' && !x.auto) } : null;
