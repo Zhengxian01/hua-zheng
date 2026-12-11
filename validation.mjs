@@ -2809,7 +2809,7 @@ async function suiteEdit() {
       settings.length = 0;
       await pg.evaluate(() => { CPF = normCpf({ open: { oa: 50000, sa: 20000, ma: 15000 }, status: 'citizen', birthYear: 1996, ceiling: 8000 }); CPF.on = true; });
       const split = await pg.evaluate(() => cpfSplit(6000, '2026-09'));   // 公民 ≤35 → OA23% SA6% MA8%
-      (Math.abs(split.oa - 1380) < 0.01 && Math.abs(split.sa - 360) < 0.01 && Math.abs(split.ma - 480) < 0.01) ? ok('CPF 公民≤35 工资 6000 按 23/6/8 拆 = OA1380 / SA360 / MA480') : bad('CPF 自动拆比例错', JSON.stringify(split));
+      (split.total === 2220 && Math.abs(split.oa - 1380.18) < 0.001 && Math.abs(split.sa - 359.86) < 0.001 && Math.abs(split.ma - 479.96) < 0.001) ? ok('CPF 公民≤35 工资 6000（官方：总 2220 → MA×0.2162 / SA×0.1621 / OA 拿剩下）= OA1380.18 / SA359.86 / MA479.96') : bad('CPF 自动拆比例错', JSON.stringify(split));
       // PR 第1年（拿 PR 2026-06，供款 2026-09 → 3 个月 → 第1年）总费率 9% → 540
       const pr1 = await pg.evaluate(() => { CPF.status = 'pr'; CPF.prStart = '2026-06'; const s = cpfSplit(6000, '2026-09'); CPF.status = 'citizen'; CPF.prStart = ''; return s; });
       (pr1.rate.prYear === 1 && Math.abs(pr1.total - 540) < 0.02) ? ok('CPF PR 第1年（拿证3个月）工资 6000 只算 9% = 540（PR 头两年费率低）') : bad('CPF PR 年资费率错', JSON.stringify(pr1));
@@ -2818,10 +2818,31 @@ async function suiteEdit() {
       (pr2.rate.prYear === 2 && Math.abs(pr2.total - 1440) < 0.02) ? ok('CPF 同一拿证日 → 明年自动升第2年 24% = 1440（不用手动改）') : bad('CPF PR 年资没自动升级', JSON.stringify(pr2));
       // 到手工资倒推基本 + 雇员/雇主拆（用来核公司的%）：公民全额 雇员20% → 到手4100 = 基本5125
       const nb = await pg.evaluate(() => { const g = cpfGrossFromNet(4100, '2026-09'); const s = cpfSplit(g, '2026-09'); return { g, emp: s.empAmt, empr: s.emprAmt, total: s.total, er: s.rate.emp, err: s.rate.empr }; });
-      (Math.abs(nb.g - 5125) < 0.01 && nb.er === 20 && nb.err === 17 && Math.abs(nb.emp - 1025) < 0.01 && Math.abs(nb.empr - 871.25) < 0.01) ? ok('CPF 到手 4100 倒推基本 5125 · 雇员20%=1025 / 雇主17%=871.25（能核公司的%）') : bad('CPF 到手倒推基本/雇员雇主拆错', JSON.stringify(nb));
+      // v11.06 官方 CPF 算法（使用者回报「差几分」）：基本 4400 → 到手 3520 → 倒推回 4400 → 总 1628 → MA 351.97 / SA 263.90 / OA 1012.13
+      const off = await pg.evaluate(() => {
+        const keep = JSON.parse(JSON.stringify(CPF)); const out = {};
+        const run = (st) => { CPF = normCpf({ ...keep, ...st }); CPF.birthYear = 2001; const c = cpfContrib(4400, 0, '2026-10'); const net = 4400 - c.empAmt; return { net, back: cpfGrossFromNet(net, '2026-10'), total: c.total, emp: c.empAmt, oa: c.oa, sa: c.sa, ma: c.ma }; };
+        out.cit = run({ status: 'citizen', prStart: '' }); out.pr1 = run({ status: 'pr', prStart: '2026-01' }); out.pr2 = run({ status: 'pr', prStart: '2025-03' });
+        CPF = normCpf({ ...keep, status: 'citizen', prStart: '' }); CPF.birthYear = 2001;
+        out.half = cpfContrib(4779.72, 0, '2026-10').total;        // 1768.4964 → 1768（不到 50 分舍去，不能先变 1768.50 再进位）
+        out.up = cpfContrib(4400.5, 0, '2026-10').total;           // 1628.185 → 1628；4401.36×0.37=1628.5032 → 1629
+        out.up2 = cpfContrib(4401.36, 0, '2026-10').total;
+        out.empFloor = cpfContrib(4404.99, 0, '2026-10').empAmt;   // 880.998 → 880（雇员份额分全部舍去）
+        const sep = cpfContrib(4400.6, 0, '2026-10').total + cpfContrib(0, 1000.6, '2026-10').total, comb = cpfContrib(4400.6, 1000.6, '2026-10').total;
+        out.combined = { sep, comb };                              // 1628.22→1628 + 370.22→370 = 1998；合起来 1998.444→1998
+        CPF = keep; return out;
+      });
+      const offOk = (o, net, tot, emp, oa, sa, ma) => o.net === net && o.back === 4400 && o.total === tot && o.emp === emp && Math.abs(o.oa - oa) < 0.001 && Math.abs(o.sa - sa) < 0.001 && Math.abs(o.ma - ma) < 0.001;
+      (offOk(off.cit, 3520, 1628, 880, 1012.13, 263.90, 351.97) && offOk(off.pr1, 4180, 396, 220, 246.19, 64.19, 85.62) && offOk(off.pr2, 3740, 1056, 660, 656.51, 171.18, 228.31))
+        ? ok('CPF 官方算法：基本 4400 → 公民 OA1012.13/SA263.90/MA351.97 · PR1 246.19/64.19/85.62 · PR2 656.51/171.18/228.31，到手倒推回 4400')
+        : bad('CPF 官方算法（4400 那组）不对', JSON.stringify(off));
+      (off.half === 1768 && off.up === 1628 && off.up2 === 1629 && off.empFloor === 880 && off.combined.comb === 1998)
+        ? ok('CPF 官方四舍五入：总额到元（1768.4964→1768、1628.5032→1629）· 雇员舍去到元（880.998→880）· 同月工资+奖金合起来算', JSON.stringify(off.combined))
+        : bad('CPF 官方四舍五入规则不对', JSON.stringify(off));
+      (Math.abs(nb.g - 5125) < 0.01 && nb.er === 20 && nb.err === 17 && nb.emp === 1025 && nb.empr === 871 && nb.total === 1896) ? ok('CPF 到手 4100 倒推基本 5125 · 官方：总 1896.25→1896（四舍五入到元）· 雇员 1025（舍去到元）· 雇主 = 差额 871') : bad('CPF 到手倒推基本/雇员雇主拆错', JSON.stringify(nb));
       // 奖金(AW)：跟工资同比例、不套月上限。公民 3000 → 3000×37% = 1110
       const bon = await pg.evaluate(() => { const b = cpfBonusSplit(3000, '2026-09'); return { total: b.total, oa: b.oa, sa: b.sa, ma: b.ma }; });
-      (Math.abs(bon.total - 1110) < 0.02 && Math.abs(bon.oa - 690) < 0.02) ? ok('CPF 奖金 3000 按 37% 拆 = +1110（OA690/SA180/MA240）') : bad('CPF 奖金拆错', JSON.stringify(bon));
+      (bon.total === 1110 && Math.abs(bon.oa - 690.09) < 0.001 && Math.abs(bon.sa - 179.93) < 0.001 && Math.abs(bon.ma - 239.98) < 0.001) ? ok('CPF 奖金 3000 按 37% = +1110（官方分配：OA690.09/SA179.93/MA239.98）') : bad('CPF 奖金拆错', JSON.stringify(bon));
       // 从记账拉「工资」分类的进账：造一笔 income category=salary SGD 4200 → cpfSalaryIncome 抓到
       const pull = await pg.evaluate(() => { DATA.push({ id: 90001, ts: '2026-09-04T10:00:00+08:00', amount: 4200, currency: 'SGD', merchant: 'Pay', source: 'm', type: 'income', category: 'salary', raw: '' }); const v = cpfSalaryIncome('2026-09'); DATA = DATA.filter(x => x.id !== 90001); return v; });
       (Math.abs(pull - 4200) < 0.01) ? ok('CPF 从记账里拉本月「工资」进账 S$4200（email 自动记的薪水直接喂 CPF，不用重打）') : bad('CPF 没拉到工资进账', String(pull));
@@ -2844,7 +2865,7 @@ async function suiteEdit() {
       const advOA = await pg.evaluate(() => document.getElementById('cpfE_oa').value);
       await pg.evaluate(() => document.getElementById('cpfModSave').click()); await pg.waitForTimeout(250);
       const saved1 = await pg.evaluate(() => { const e = CPF.entries.find(x => x.month === cpfCurMonth()); return e ? { oa: e.oa, sa: e.sa, ma: e.ma } : null; });
-      (advOA && Math.abs(parseFloat(advOA) - 1380) < 0.01 && saved1 && Math.abs(saved1.oa - 1380) < 0.01) ? ok('走弹窗存大额：OA 1380 进了 number 输入框也存进去了（没被千分位逗号坑成 0）', JSON.stringify(saved1)) : bad('弹窗存的 OA 不对（可能逗号进 number 框变空存成0）', `adv=${advOA} saved=${JSON.stringify(saved1)}`);
+      (advOA && Math.abs(parseFloat(advOA) - 1380.18) < 0.001 && saved1 && Math.abs(saved1.oa - 1380.18) < 0.001) ? ok('走弹窗存大额：OA 1380.18 进了 number 输入框也存进去了（没被千分位逗号坑成 0）', JSON.stringify(saved1)) : bad('弹窗存的 OA 不对（可能逗号进 number 框变空存成0）', `adv=${advOA} saved=${JSON.stringify(saved1)}`);
       await pg.evaluate(() => { try { closeCpfMod(); } catch (e) {} }); await dismiss();
       // 2f) v11.47 自己存钱进 CPF（voluntary top-up）：选单个账户 or 全部按比例分 → 存成 kind:'topup' 一笔
       await pg.evaluate(() => { CPF = normCpf({ open: { oa: 0, sa: 0, ma: 0 }, status: 'citizen', birthYear: 1996 }); CPF.on = true; openCpfMod('topup'); });
@@ -2860,7 +2881,7 @@ async function suiteEdit() {
       await pg.evaluate(() => document.querySelector('#cpfTWhich [data-tw="split"]').click());
       await pg.evaluate(() => { const a = document.getElementById('cpfTAmt'); a.value = '3700'; a.dispatchEvent(new Event('input', { bubbles: true })); }); await pg.waitForTimeout(120);
       const tsplit = await pg.evaluate(() => JSON.parse(document.getElementById('cpfTAmt').dataset.split || '{}'));
-      (Math.abs(tsplit.oa - 2300) < 0.01 && Math.abs(tsplit.sa - 600) < 0.01 && Math.abs(tsplit.ma - 800) < 0.01) ? ok('CPF 自己存「全部」按 23/6/8 分：3700 = OA2300/SA600/MA800') : bad('CPF 自己存全部分错', JSON.stringify(tsplit));
+      (Math.abs(tsplit.oa - 2300.29) < 0.001 && Math.abs(tsplit.sa - 599.77) < 0.001 && Math.abs(tsplit.ma - 799.94) < 0.001) ? ok('CPF 自己存「全部」按官方比例分：3700 = OA2300.29/SA599.77/MA799.94（三格加起来刚好 3700）') : bad('CPF 自己存全部分错', JSON.stringify(tsplit));
       await pg.evaluate(() => { try { closeCpfMod(); } catch (e) {} }); await dismiss();
       // 2g) v11.47 没 PR 的人可以隐藏 CPF 卡（设置里再打开）：CPF.hidden 一切换，总览整条 el.hidden，且随 prefs.cpf 同步存
       const hz = await pg.evaluate(() => { CPF.hidden = true; buildCpfCard(); const el = document.getElementById('cpfCard'); return { hidden: CPF.hidden, elHidden: !!el.hidden, empty: el.innerHTML === '' }; });
