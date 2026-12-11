@@ -2818,7 +2818,7 @@ async function suiteEdit() {
       (pr2.rate.prYear === 2 && Math.abs(pr2.total - 1440) < 0.02) ? ok('CPF 同一拿证日 → 明年自动升第2年 24% = 1440（不用手动改）') : bad('CPF PR 年资没自动升级', JSON.stringify(pr2));
       // 到手工资倒推基本 + 雇员/雇主拆（用来核公司的%）：公民全额 雇员20% → 到手4100 = 基本5125
       const nb = await pg.evaluate(() => { const g = cpfGrossFromNet(4100, '2026-09'); const s = cpfSplit(g, '2026-09'); return { g, emp: s.empAmt, empr: s.emprAmt, total: s.total, er: s.rate.emp, err: s.rate.empr }; });
-      // v11.06 官方 CPF 算法（使用者回报「差几分」）：基本 4400 → 到手 3520 → 倒推回 4400 → 总 1628 → MA 351.97 / SA 263.90 / OA 1012.13
+      // v11.06 官方 CPF 算法（使用者回报「差几分」）：基本 4400 → 到手 3520 → 倒推回 4400 → 总 1628 → MA 351.97 / SA 263.89 / OA 1012.14（MA、SA 舍去到分；PR1 396 → 246.20/64.19/85.61 对过实际入账）
       const off = await pg.evaluate(() => {
         const keep = JSON.parse(JSON.stringify(CPF)); const out = {};
         const run = (st) => { CPF = normCpf({ ...keep, ...st }); CPF.birthYear = 2001; const c = cpfContrib(4400, 0, '2026-10'); const net = 4400 - c.empAmt; return { net, back: cpfGrossFromNet(net, '2026-10'), total: c.total, emp: c.empAmt, oa: c.oa, sa: c.sa, ma: c.ma }; };
@@ -2833,8 +2833,8 @@ async function suiteEdit() {
         CPF = keep; return out;
       });
       const offOk = (o, net, tot, emp, oa, sa, ma) => o.net === net && o.back === 4400 && o.total === tot && o.emp === emp && Math.abs(o.oa - oa) < 0.001 && Math.abs(o.sa - sa) < 0.001 && Math.abs(o.ma - ma) < 0.001;
-      (offOk(off.cit, 3520, 1628, 880, 1012.13, 263.90, 351.97) && offOk(off.pr1, 4180, 396, 220, 246.19, 64.19, 85.62) && offOk(off.pr2, 3740, 1056, 660, 656.51, 171.18, 228.31))
-        ? ok('CPF 官方算法：基本 4400 → 公民 OA1012.13/SA263.90/MA351.97 · PR1 246.19/64.19/85.62 · PR2 656.51/171.18/228.31，到手倒推回 4400')
+      (offOk(off.cit, 3520, 1628, 880, 1012.14, 263.89, 351.97) && offOk(off.pr1, 4180, 396, 220, 246.20, 64.19, 85.61) && offOk(off.pr2, 3740, 1056, 660, 656.53, 171.17, 228.30))
+        ? ok('CPF 官方算法：基本 4400 → 公民 OA1012.14/SA263.89/MA351.97 · PR1 246.20/64.19/85.61（=使用者 CPF 实际入账）· PR2 656.53/171.17/228.30，到手倒推回 4400')
         : bad('CPF 官方算法（4400 那组）不对', JSON.stringify(off));
       (off.half === 1768 && off.up === 1628 && off.up2 === 1629 && off.empFloor === 880 && off.combined.comb === 1998)
         ? ok('CPF 官方四舍五入：总额到元（1768.4964→1768、1628.5032→1629）· 雇员舍去到元（880.998→880）· 同月工资+奖金合起来算', JSON.stringify(off.combined))

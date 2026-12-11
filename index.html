@@ -3140,7 +3140,7 @@ const CPF_RATIO=[[35,{oa:0.6217,sa:0.1621,ma:0.2162}],[45,{oa:0.5677,sa:0.1891,m
 function cpfRatioFor(age){const a=(age==null||!isFinite(age))?30:age;for(const[cap,r]of CPF_RATIO)if(a<=cap)return r;
   const al=cpfAllocFor(a),f=(al.oa+al.sa+al.ma)||1;return {oa:al.oa/f,sa:al.sa/f,ma:al.ma/f};}
 /* 一笔总供款 → OA/SA/MA（官方顺序：MA → SA → 剩下给 OA；MA、SA 四舍五入到分） */
-function cpfAllocTotal(total,age){const r=cpfRatioFor(age),rd=x=>Math.round(x*100)/100;const ma=rd(total*r.ma),sa=rd(total*r.sa);return {oa:rd(total-ma-sa),sa,ma};}
+function cpfAllocTotal(total,age){const r=cpfRatioFor(age),tc=Math.round(total*100);const ma=Math.floor(tc*r.ma+1e-6),sa=Math.floor(tc*r.sa+1e-6);return {oa:(tc-ma-sa)/100,sa:sa/100,ma:ma/100};}   // MA、SA 舍去到分，OA 拿剩下（对过 CPF 实际入账：396 → OA 246.20 / SA 64.19 / MA 85.61）
 /* intCredited：已经自动补过利息的【最后一个年份】。每年过完，那年的利息在次年 1 月入；
    app 一开就检查有没有该补的、自动补上（automation）。首次设置认定当前余额已含到去年利息。 */
 function defaultCpf(){return {on:false,hidden:false,open:{oa:0,sa:0,ma:0},status:'citizen',prStart:'',birthYear:0,ceiling:8000,intCredited:0,salaryFrom:'',payShift:true,creditDay:14,entries:[]};}
