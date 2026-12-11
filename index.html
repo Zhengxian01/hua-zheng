@@ -135,6 +135,8 @@ body.pagelock{position:fixed;left:0;right:0;width:100%;overflow:hidden}
 .cal-c .ce{color:var(--red);margin-top:2px}
 .cal-c .cin{color:var(--emerald)}
 .cal-c .ce.hide,.cal-c .cin.hide{display:none}
+.cal-c .ce.ref{color:var(--emerald)}   /* v11.60 当天退款比支出多 → 绿色「+5」 */
+.neg{filter:grayscale(1);opacity:.6}   /* v11.60 净额是负数的那行（被退款扣成负）：放最底、灰字 */
 .cal-c.today{outline:2px solid var(--emerald);outline-offset:-2px}
 /* v11.12 选中某一天：格子明显高亮 —— 用数值颜色 --num 描一圈粗环 + 号码变色 + 微微抬起，
    跟 today 的翠绿描边天生区分。以前点了日期只有下面弹速览、格子毫无变化 → 不知道选了哪天（使用者反馈）。 */
@@ -3497,6 +3499,11 @@ const isInc=r=>r.type==='income';
    isOffset：这笔是「拿去抵扣支出」的收入。netInc：真正算进收入的（排除 offset）。 */
 const isOffset=r=>r.type==='income'&&!!r.offset;
 const isNetInc=r=>r.type==='income'&&!r.offset;
+/* v11.60 花费口径统一：所有「花费」数字 = 支出 − 退款抵扣。isSpend 挑出要算进花费的（支出 + 抵扣退款），
+   netOf 把退款变负数。各处加总一律用这两个，不各写各的。笔数 / 最大一笔只看支出（!isInc）。 */
+const isSpend=r=>!isInc(r)||isOffset(r);
+const netOf=r=>isOffset(r)?-sgdOf(r):sgdOf(r);
+const sgdSigned=v=>(v<0?'−':'')+'S$'+fmt(Math.abs(v));   // 负数那行显示「−S$4.00」
 
 /* ═══════════════ v9.94 开机三件事 ═══════════════
    现象（实测，每个 API 延迟 900ms 模拟 4G）：
@@ -3898,9 +3905,10 @@ function donutSegs(byKey,tot){const entries=Object.entries(byKey).sort((a,b)=>b[
    上月总额 buildTrend 本来就在算；这里再 filter 一次（monthKey 有记忆化，便宜），不新增 N×M。 */
 function buildInsights(){
   const el=document.getElementById('dvGlance');if(!el)return;
-  const rows=DATA.filter(x=>sameMonth(x.ts)&&!isInc(x));
+  const spend=DATA.filter(x=>sameMonth(x.ts)&&isSpend(x));
+  const rows=spend.filter(x=>!isInc(x));   // 笔数 / 最大一笔只看支出
   if(!rows.length){el.innerHTML='<div class="gdhint" style="text-align:center;padding:20px 0">本月还没有支出</div>';return;}
-  const exp=rows.reduce((s,r)=>s+sgdOf(r),0);
+  const exp=spend.reduce((s,r)=>s+netOf(r),0);   // v11.60 净额（扣退款）
   const prev=new Date(viewMonth.getFullYear(),viewMonth.getMonth()-1,1);
   const isCur=mkOf(viewMonth)===mkOf(sgMonthDate(Date.now()));
   const dim=new Date(viewMonth.getFullYear(),viewMonth.getMonth()+1,0).getDate();
@@ -3916,7 +3924,7 @@ function buildInsights(){
   const prevDim=new Date(viewMonth.getFullYear(),viewMonth.getMonth(),0).getDate();
   const cutDay=isCur?Math.min(todaySg,prevDim):prevDim;
   const samePeriod=isCur&&todaySg<=prevDim;   /* 今天没超过上月天数，才是真·同期 */
-  const lastExp=monthsIn(prev).reduce((s,r)=>(parseInt(isoDay(r.ts).slice(8,10),10)<=cutDay?s+sgdOf(r):s),0);
+  const lastExp=monthsIn(prev).reduce((s,r)=>(parseInt(isoDay(r.ts).slice(8,10),10)<=cutDay?s+netOf(r):s),0);
   const kCmp=samePeriod?'<span class="k" style="font-size:12px">比上月同期</span>':'<span class="k">比上月</span>';
   let big=rows[0];for(const r of rows)if(sgdOf(r)>sgdOf(big))big=r;
   let h='<div class="glance">';
@@ -3930,7 +3938,7 @@ function buildInsights(){
   }else h+=`<div class="gl">${kCmp}<span class="val">${samePeriod?'上月同期没有支出':'上月没有支出'}</span></div>`;
   h+=`<div class="gl"><span class="k">最大一笔</span><span class="val">S$${fmt(sgdOf(big))} · ${esc(big.merchant||catInfo(big).n)}</span></div>`;
   if(isCur){
-    const {by}=catAgg(rows);let warn='';
+    const {by}=catAgg(spend);let warn='';
     for(const k of Object.keys(BUD)){
       const lim=+BUD[k];if(!lim||lim<=0)continue;
       const spent=(by[k]&&by[k].v)||0;if(spent<=0)continue;
@@ -3959,17 +3967,17 @@ function payKey(r){
 }
 function buildByCard(){
   const el=document.getElementById('dvCard');if(!el)return;
-  const rows=DATA.filter(x=>sameMonth(x.ts)&&!isInc(x));
+  const rows=DATA.filter(x=>sameMonth(x.ts)&&isSpend(x));   // v11.60 退款从同一个付款方式扣
   if(!rows.length){el.innerHTML='<div class="gdhint" style="text-align:center;padding:20px 0">本月还没有支出</div>';return;}
   const g={};
-  for(const r of rows){const key=payKey(r);(g[key]||(g[key]={v:0,n:0}));g[key].v+=sgdOf(r);g[key].n++;}
-  const ents=Object.entries(g).sort((a,b)=>b[1].v-a[1].v);
+  for(const r of rows){const key=payKey(r);(g[key]||(g[key]={v:0,n:0}));g[key].v+=netOf(r);if(!isOffset(r))g[key].n++;}
+  const ents=Object.entries(g).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);   // 负数那行自然排最底
   if(ents.length<=1){el.innerHTML=`<div class="gdhint" style="text-align:center;padding:20px 0">本月都用同一种方式付 · ${esc(ents[0]?ents[0][0]:'')}</div>`;return;}
-  const tot=ents.reduce((s,[,o])=>s+o.v,0),maxV=ents[0][1].v||1;
+  const tot=ents.reduce((s,[,o])=>s+o.v,0),maxV=Math.max(ents[0][1].v,0)||1;
   const PAL=['#3D82F6','#12B5A6','#F5972B','#B15CE0','#EC5FA0','#0BA678','#E7A33E','#6EA8FF'];   /* 每张卡一个颜色点缀 */
   let h='<div class="bycardlist">';
-  h+=ents.map(([k,o],i)=>{const pct=Math.round(o.v/(tot||1)*100);const col=PAL[i%PAL.length];
-    return `<div class="cardrow" style="--mc:${col}"><span class="cn">${esc(k)}</span><span class="cbarw"><span class="cbar" style="width:${Math.round(o.v/maxV*100)}%;background:linear-gradient(90deg,${col},${col}99)"></span></span><span class="cv2">S$${fmt(o.v)} · ${pct}%</span></div>`;}).join('');
+  h+=ents.map(([k,o],i)=>{const neg=o.v<0;const pct=Math.round(o.v/(tot||1)*100);const col=PAL[i%PAL.length];
+    return `<div class="cardrow${neg?' neg':''}" style="--mc:${col}"><span class="cn">${esc(k)}</span><span class="cbarw"><span class="cbar" style="width:${neg?0:Math.round(o.v/maxV*100)}%;background:linear-gradient(90deg,${col},${col}99)"></span></span><span class="cv2">${neg?sgdSigned(o.v):`S$${fmt(o.v)} · ${pct}%`}</span></div>`;}).join('');
   el.innerHTML=h+'</div>';
 }
 
@@ -4065,7 +4073,7 @@ function updateHeader(){
   const bal=inc-exp;const be=document.getElementById('tBal');
   be.innerHTML=(bal<0?'-':'')+'<small>S$</small>'+fmt(Math.abs(bal));
   be.style.color=bal<0?'#FF9FA5':'';   /* 负数强制红，盖过 --num */
-  document.getElementById('tCount').textContent=rows.length;
+  document.getElementById('tCount').textContent=rows.filter(r=>!isInc(r)).length;   // v11.60 只数支出（收入 / 退款不算一笔花费）
   buildHeroChip(rows,exp);
 }
 /* v11.30 hero 顶部「比上月同期 +X%，多出来的在餐饮」小胶囊。
@@ -4082,8 +4090,8 @@ function buildHeroChip(rows,exp){
   const cutDay=isCur?Math.min(todaySg,prevDim):prevDim;
   const samePeriod=isCur&&todaySg<=prevDim;
   const prevRows=monthsIn(prev).filter(r=>parseInt(isoDay(r.ts).slice(8,10),10)<=cutDay);
-  const expNow=rows.filter(r=>!isInc(r)).reduce((s,r)=>s+sgdOf(r),0);
-  const lastExp=prevRows.filter(r=>!isInc(r)).reduce((s,r)=>s+sgdOf(r),0);
+  const expNow=rows.filter(isSpend).reduce((s,r)=>s+netOf(r),0);       // v11.60 两边都扣退款
+  const lastExp=prevRows.filter(isSpend).reduce((s,r)=>s+netOf(r),0);
   if(lastExp<=0){hide();return;}
   const d=expNow-lastExp,pc=Math.round(d/lastExp*100);
   if(pc===0){hide();return;}
@@ -4091,8 +4099,8 @@ function buildHeroChip(rows,exp){
   const lab=samePeriod?(prev.getMonth()+1)+'月同期':(prev.getMonth()+1)+'月';
   /* 涨得最多 / 省得最多的那个分类 */
   const nowBy={},preBy={};
-  rows.filter(r=>!isInc(r)).forEach(r=>{const k=catInfo(r).n;nowBy[k]=(nowBy[k]||0)+sgdOf(r);});
-  prevRows.filter(r=>!isInc(r)).forEach(r=>{const k=catInfo(r).n;preBy[k]=(preBy[k]||0)+sgdOf(r);});
+  rows.filter(isSpend).forEach(r=>{const k=catInfo(r).n;nowBy[k]=(nowBy[k]||0)+netOf(r);});
+  prevRows.filter(isSpend).forEach(r=>{const k=catInfo(r).n;preBy[k]=(preBy[k]||0)+netOf(r);});
   let topK='',topD=up?0:1e9;
   new Set([...Object.keys(nowBy),...Object.keys(preBy)]).forEach(k=>{
     const dd=(nowBy[k]||0)-(preBy[k]||0);
@@ -4167,10 +4175,10 @@ function buildTodo(){
      纯 O(当月) + 一次 O(全量) 的首次判断；只挑最大那笔，不刷屏。可「本月知道了」一键消。 */
   try{
     const mk2=mkOf(viewMonth),ign2=(IGN_BUD['unusual@'+mk2]||{});
-    const mrows=DATA.filter(x=>sameMonth(x.ts)&&!isInc(x));
+    const mspend=DATA.filter(x=>sameMonth(x.ts)&&isSpend(x)),mrows=mspend.filter(x=>!isInc(x));
     if(mrows.length>=4){
       let big=mrows[0];for(const r of mrows)if(sgdOf(r)>sgdOf(big))big=r;
-      const bigv=sgdOf(big),avg=mrows.reduce((a,r)=>a+sgdOf(r),0)/mrows.length;
+      const bigv=sgdOf(big),avg=mspend.reduce((a,r)=>a+netOf(r),0)/mrows.length;   // v11.60 均价 = 净额 ÷ 支出笔数
       const mkey=(big.merchant||'').trim().toUpperCase();
       const bt=+new Date(big.ts);
       const firstEver=!!mkey&&!DATA.some(x=>x!==big&&+new Date(x.ts)<bt&&(x.merchant||'').trim().toUpperCase()===mkey);
@@ -4219,8 +4227,9 @@ function buildCalendar(){
   document.getElementById('calNav').innerHTML=
     `<button data-mv="-1">←</button><span class="cmn">${m+1}月 ${y}</span><button data-mv="1">→</button>`;const first=new Date(y,m,1).getDay(),dim=new Date(y,m+1,0).getDate();
   const perE={},perI={};
-  DATA.filter(x=>sameMonth(x.ts)).forEach(x=>{const d=new Date(x.ts).getDate();const v=sgdOf(x);
-    if(isInc(x))perI[d]=(perI[d]||0)+v;else perE[d]=(perE[d]||0)+v;});
+  /* v11.60 每天支出 = 当天支出 − 当天入账的退款抵扣；当天收入不含退款 */
+  DATA.filter(x=>sameMonth(x.ts)).forEach(x=>{const d=new Date(x.ts).getDate();
+    if(isSpend(x))perE[d]=(perE[d]||0)+netOf(x);else perI[d]=(perI[d]||0)+sgdOf(x);});
   const t=new Date(),isCur=y===t.getFullYear()&&m===t.getMonth();
   /* v7.2 事项圆点：纯记录，不分做没做。过去的日子 = 暗点，今天/以后 = 亮点。全自动，不用打勾。 */
   const perV={};const tk=todayKey();
@@ -4240,12 +4249,12 @@ function buildCalendar(){
     h=hd+'<div class="cal-grid">';
     for(let i=0;i<first;i++)h+='<div></div>';
     for(let d=1;d<=dim;d++){
-      const e=perE[d]||0,inc=perI[d]||0;const v=perV[d];
-      const any=(e>0||inc>0||!!v);
+      const e=Math.round((perE[d]||0)*100)/100,inc=perI[d]||0;const v=perV[d];
+      const any=(e!==0||inc>0||!!v);
       const dayKey=`${y}-${String(m+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
       h+=`<div class="cal-c${any?' has':''}${isCur&&d===t.getDate()?' today':''}${dayKey===peekKey?' sel':''}" data-day="${dayKey}">`
         +`<span class="dn">${d}${v?`<i class="evdot${v.past?' done':''}"></i>`:''}</span>`
-        +`<span class="ce${e>0?'':' hide'}">${e>0?'-'+calAmt(e):''}</span>`
+        +`<span class="ce${e>0?'':e<0?' ref':' hide'}">${e>0?'-'+calAmt(e):e<0?'+'+calAmt(-e):''}</span>`
         +`<span class="cin${inc>0?'':' hide'}">${inc>0?'+'+calAmt(inc):''}</span>`
         +`</div>`;}
     h+='</div>';
@@ -4414,7 +4423,8 @@ function buildDonut(){
       const nm=(k==='__other__')?'其他':catDef(k,'expense').n;
       const pct=Math.round(o.v/(ringTot||1)*100);
       return `<div class="dlg"><span class="dlgdot" style="background:${o.c}"></span><span class="dlgn">${esc(nm)}</span><span class="dlgp">${pct}%</span></div>`;
-    }).join('');
+    }).join('')+Object.entries(agg.by).filter(([,o])=>o.v<-0.005).sort((a,b)=>b[1].v-a[1].v).map(([k,o])=>   // v11.60 负数分类：环形不画，图例最底列出
+      `<div class="dlg neg"><span class="dlgdot" style="background:${o.c}"></span><span class="dlgn">${esc(catDef(k,'expense').n)}</span><span class="dlgp">${sgdSigned(o.v)}</span></div>`).join('');
   }
 }
 /* 保留前 N 大分类，其余合并成「其他」（灰）。不足 N+1 类时原样返回（不显示多余的「其他」）。 */
@@ -4440,7 +4450,7 @@ function catPrevSamePeriod(){
   const cutDay=isCur?Math.min(todaySg,prevDim):prevDim;
   const samePeriod=isCur&&todaySg<=prevDim;
   const by={};
-  monthsIn(prev).forEach(r=>{if(isOffset(r))return;if(parseInt(isoDay(r.ts).slice(8,10),10)>cutDay)return;by[catKey(r)]=(by[catKey(r)]||0)+sgdOf(r);});
+  monthsIn(prev).forEach(r=>{if(parseInt(isoDay(r.ts).slice(8,10),10)>cutDay)return;by[catKey(r)]=(by[catKey(r)]||0)+netOf(r);});   // v11.60 上月同期也扣退款
   return {by,samePeriod};
 }
 function catDeltaChip(now,prev){
@@ -4461,34 +4471,36 @@ function buildCats(){
   buildDetailSummary();buildDetailBar();buildByMerchant();buildByCard();applyDTView();
   const rows=DATA.filter(x=>sameMonth(x.ts)&&(!isInc(x)||isOffset(x)));   /* v11.11 含抵扣退款（负数），分类跟着减 */
   const {by,cnt}=catAgg(rows);const ce=document.getElementById('cats');if(!ce)return;
-  const entries=Object.entries(by).filter(([,o])=>o.v>0.005).sort((a,b)=>b[1].v-a[1].v);   /* 被退款减到 0 的分类不列 */
+  /* v11.60 被退款扣成负数的分类也列（排最底、灰字、显示负数）；刚好扣到 0 的不列 → 各行加起来 = hero 大数字 */
+  const entries=Object.entries(by).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);
   const tot=entries.reduce((s,[,o])=>s+o.v,0);
   if(!entries.length){ce.innerHTML='<div style="padding:16px;color:var(--muted);font-size:13px;text-align:center">本月还没有支出</div>';return;}
-  const maxV=entries[0][1].v;
+  const maxV=Math.max(entries[0][1].v,0)||1;
   const prev=catPrevSamePeriod();
   /* 每个分类里的商家频次（跳过抵扣退款） */
   const merch={};
-  rows.forEach(r=>{if(isOffset(r))return;const k=catKey(r);const mn=(r.merchant||'').trim()||'（未标商家）';
-    const mm=merch[k]||(merch[k]={});(mm[mn]||(mm[mn]={v:0,c:0}));mm[mn].v+=sgdOf(r);mm[mn].c++;});
+  rows.forEach(r=>{const k=catKey(r);const mn=(r.merchant||'').trim()||'（未标商家）';   // v11.60 退款从同名商家扣，笔数只数支出
+    const mm=merch[k]||(merch[k]={});(mm[mn]||(mm[mn]={v:0,c:0}));mm[mn].v+=netOf(r);if(!isOffset(r))mm[mn].c++;});
   /* v11.36 每个分类近半年趋势：一趟共用的 (月×分类) 分桶，O(6 个月)，不按分类重复扫 */
   const tEnd=new Date(viewMonth.getFullYear(),viewMonth.getMonth(),1);
   const tMonths=[];for(let i=5;i>=0;i--)tMonths.push(new Date(tEnd.getFullYear(),tEnd.getMonth()-i,1));
   const tLabels=tMonths.map(d=>(d.getMonth()+1)+'月');
   const trendBy={};
-  tMonths.forEach((d,mi)=>{monthsIn(d).forEach(r=>{if(isOffset(r))return;const kk=catKey(r);(trendBy[kk]||(trendBy[kk]=[0,0,0,0,0,0]))[mi]+=sgdOf(r);});});
-  ce.innerHTML=entries.map(([k,o])=>{const c=catDef(k,'expense');const pct=Math.round(o.v/(tot||1)*100);
-    const delta=catDeltaChip(o.v,prev.by[k]||0);
+  tMonths.forEach((d,mi)=>{monthsIn(d).forEach(r=>{const kk=catKey(r);(trendBy[kk]||(trendBy[kk]=[0,0,0,0,0,0]))[mi]+=netOf(r);});});   // v11.60 趋势也扣退款
+  ce.innerHTML=entries.map(([k,o])=>{const c=catDef(k,'expense');const pct=Math.round(o.v/(tot||1)*100);const neg=o.v<0;
+    const delta=neg?'':catDeltaChip(o.v,prev.by[k]||0);
     /* 展开明细：近半年趋势小图 + 商家频次；默认收着，点分类行才展开 */
-    const ser=trendBy[k]||[0,0,0,0,0,0],tmx=Math.max.apply(null,ser)||1;
+    const ser=(trendBy[k]||[0,0,0,0,0,0]).map(v=>Math.max(v,0)),tmx=Math.max.apply(null,ser)||1;   // 柱子只画正数
     const tbars=ser.map((v,i)=>{const lab=v>0?(v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)):'';   /* 每根柱上标月总（紧凑：782 / 1.3k），当月加粗 */
       return `<i class="ctb${i===5?' on':''}" style="height:${v>0?Math.max(8,v/tmx*80).toFixed(1):0}%">${lab?`<b class="ctval">${lab}</b>`:''}</i>`;}).join('');
     const trend=`<div class="cattrend" style="--tc:${c.c}"><div class="ctcap">近半年 · 月总 SGD</div><div class="ctbars">${tbars}</div><div class="ctfoot">${tLabels.map(l=>`<span>${l}</span>`).join('')}</div></div>`;
-    const ms=Object.entries(merch[k]||{}).sort((a,b)=>b[1].v-a[1].v).slice(0,8);
-    const mrows2=ms.map(([mn,m])=>{const freq=m.c>=4,avg=m.v/m.c;
-      return `<div class="mbr"><span class="mn">${esc(mn)}${m.c>1?` <span class="mx">×${m.c}</span>`:''}</span><span class="mv">S$${fmt(m.v)}</span></div>`
+    const ms=Object.entries(merch[k]||{}).filter(([,m])=>Math.abs(m.v)>0.005).sort((a,b)=>b[1].v-a[1].v).slice(0,8);
+    const mrows2=ms.map(([mn,m])=>{const freq=m.c>=4,avg=m.c?m.v/m.c:0;
+      return `<div class="mbr${m.v<0?' neg':''}"><span class="mn">${esc(mn)}${m.c>1?` <span class="mx">×${m.c}</span>`:''}</span><span class="mv">${sgdSigned(m.v)}</span></div>`
         +(freq?`<div class="mnote">本月常去 · 平均 S$${fmt(avg)}</div>`:'');}).join('');
     const detail=`<div class="subbreak hide" data-sb="${k}">`+trend+mrows2+`</div>`;
-    return `<div class="catrow" data-cat="${k}" style="--catc:${c.c}"><div class="ci" style="background:${soft(c.c)}">${c.i}</div><div class="cn"><div class="nm">${c.n}${delta}${budTag(k,o.v)}</div><div class="track"><div class="fl" style="width:${Math.max(o.v/maxV*100,4)}%;background:${c.c}"></div></div></div><div class="cv"><div class="cm${budOver(k,o.v)}">${fmt(o.v)}</div><div class="cp">${pct}% · ${cnt[k]}笔</div></div></div>${detail}`;}).join('');
+    if(neg)return `<div class="catrow neg" data-cat="${k}" style="--catc:${c.c}"><div class="ci" style="background:${soft(c.c)}">${c.i}</div><div class="cn"><div class="nm">${c.n}</div><div class="track"><div class="fl" style="width:0;background:${c.c}"></div></div></div><div class="cv"><div class="cm">${'−'+fmt(-o.v)}</div><div class="cp">退款抵扣${cnt[k]?` · ${cnt[k]}笔`:''}</div></div></div>${detail}`;
+    return `<div class="catrow" data-cat="${k}" style="--catc:${c.c}"><div class="ci" style="background:${soft(c.c)}">${c.i}</div><div class="cn"><div class="nm">${c.n}${delta}${budTag(k,o.v)}</div><div class="track"><div class="fl" style="width:${Math.max(o.v/maxV*100,4)}%;background:${c.c}"></div></div></div><div class="cv"><div class="cm${budOver(k,o.v)}">${fmt(o.v)}</div><div class="cp">${pct}% · ${cnt[k]||0}笔</div></div></div>${detail}`;}).join('');
 }
 /* v9.80 预算徽章（解法1）：主进度条不动（保留分类比大小），预算做成名字右边的彩色徽章。
    小预算也看得清（是文字不是长度）。三档色：正常绿·快到橙·超支红。没设上限 → 不显示。
@@ -4527,14 +4539,14 @@ function barWindowEnd(){
    现在走记忆化的 monthKey：同一个 ts 只解析一次，之后是字串比对。 */
 function monthsIn(d){
   const k=mkOf(d);
-  return DATA.filter(x=>monthKey(x.ts)===k&&!isInc(x));
+  return DATA.filter(x=>monthKey(x.ts)===k&&isSpend(x));   // v11.60 支出 + 退款抵扣（加总时用 netOf，退款是负数）
 }
 /* v6.3→6.4 半年趋势：最近 6 个月月总支出（SGD）。带 Y 轴刻度 + 网格线。裸渲染（外层 combocard 给背景）。数据全存，这只是显示窗口。 */
 function buildTrend(){
   const wrap=document.getElementById('trendWrap');if(!wrap)return;
   const end=new Date(viewMonth.getFullYear(),viewMonth.getMonth(),1);
   const data=[];for(let i=5;i>=0;i--){const d=new Date(end.getFullYear(),end.getMonth()-i,1);
-    data.push({d,tot:monthsIn(d).reduce((s,r)=>s+sgdOf(r),0)});}
+    data.push({d,tot:monthsIn(d).reduce((s,r)=>s+netOf(r),0)});}
   const rawMax=Math.max(...data.map(x=>x.tot),1);
   const niceMax=(m=>{const p=Math.pow(10,Math.floor(Math.log10(m)));const u=m/p;const step=u<=1?1:u<=2?2:u<=5?5:10;return step*p;})(rawMax);
   const n=data.length,W=300,H=96,padX=6,padT=8,padB=8;
@@ -4586,11 +4598,12 @@ function buildMonthBars(){
   data.forEach(m=>{
     const isCur=(m.d.getFullYear()===viewMonth.getFullYear()&&m.d.getMonth()===viewMonth.getMonth());
     /* 整条的宽度按「占最大月份的比例」，条里再按分类切段 */
-    const fill=m.tot?Math.max(m.tot/max*100,2):0;
+    const fill=m.tot>0?Math.max(m.tot/max*100,2):0;
     let segs='';
-    if(m.tot){
-      Object.entries(m.by).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>{
-        segs+=`<i class="hseg" style="width:${(o.v/m.tot*fill).toFixed(2)}%;background:${catDef(k).c}"></i>`;
+    if(m.tot>0){
+      const posSum=Object.values(m.by).reduce((s,o)=>s+Math.max(o.v,0),0)||1;   // v11.60 负数分类当 0 画，正的段按正数和分
+      Object.entries(m.by).filter(([,o])=>o.v>0).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>{
+        segs+=`<i class="hseg" style="width:${(o.v/posSum*fill).toFixed(2)}%;background:${catDef(k).c}"></i>`;
       });
     }
     h+=`<button class="hrow${isCur?' cur':''}" data-m="${m.d.getFullYear()}-${m.d.getMonth()}">`
@@ -4660,17 +4673,18 @@ function dayEl(r){const el=document.createElement('div');el.className='day';el.d
 function daySumMap(){
   const m=Object.create(null);
   for(const x of DATA){
-    if(isInc(x))continue;
+    if(!isSpend(x))continue;   // v11.60 当天支出 − 当天退款
     const k=isoDay(x.ts); if(!k)continue;
-    m[k]=(m[k]||0)+sgdOf(x);
+    m[k]=(m[k]||0)+netOf(x);
   }
   return m;
 }
 function updateDaySubtotal(day,map){
   const dk=day.dataset.day;
   const sum=map?(map[dk]||0)
-               :DATA.filter(x=>isoDay(x.ts)===dk&&!isInc(x)).reduce((s,x)=>s+sgdOf(x),0);
-  day.querySelector('.dt').textContent=sum?'支 '+fmt(sum):'';
+               :DATA.filter(x=>isoDay(x.ts)===dk&&isSpend(x)).reduce((s,x)=>s+netOf(x),0);
+  const sr=Math.round(sum*100)/100;
+  day.querySelector('.dt').textContent=sr>0?'支 '+fmt(sr):sr<0?'退 +'+fmt(-sr):'';
 }
 /* v3.0 搜索：有关键字时**跨全部月份**搜（不然搜不到以前的）；没关键字才只看当月 */
 let QRY='';
@@ -4808,9 +4822,10 @@ function buildDayPage(dayKey){
     .sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0).map(p=>p[1]);
   const d=new Date(dayKey+'T00:00:00');const _lun=lunarText(dayKey);
   document.getElementById('dpTitle').innerHTML=`${d.getMonth()+1}月${d.getDate()}日 ${WD[d.getDay()]}`+(_lun?` <span class="dptlun"><i>农历</i> ${_lun}</span>`:'');
-  const exp=rows.filter(r=>!isInc(r));const totExp=exp.reduce((s,r)=>s+sgdOf(r),0);
-  const inc=rows.filter(r=>isInc(r)).reduce((s,r)=>s+sgdOf(r),0);
-  const {by,cnt}=catAgg(exp);
+  /* v11.60 当天支出 = 支出 − 当天退款；收入不含退款；笔数只数支出 */
+  const exp=rows.filter(r=>!isInc(r));const spendD=rows.filter(isSpend);const totExp=spendD.reduce((s,r)=>s+netOf(r),0);
+  const inc=rows.filter(isNetInc).reduce((s,r)=>s+sgdOf(r),0);
+  const {by,cnt}=catAgg(spendD);
   const evs=evOfDay(dayKey);
   /* v7.1 ① 删掉「当天支出」总额卡 —— 环形图中间已经写着同一个数字了，白占一屏。
      ② 花费 / 事项 分两个 tab，不再混在一条时间轴里。 */
@@ -4829,9 +4844,10 @@ function buildDayPage(dayKey){
     if(hasExp||inc){
       h+='<div class="dp-donut">';
       if(hasExp){
-        const entries=Object.entries(by).sort((a,b)=>b[1].v-a[1].v);
-        h+=`<div class="donut sm"><svg viewBox="0 0 42 42">${donutSegs(by,totExp)}</svg><div class="ctr"><span class="l">当天支出</span><span class="v"><span class="s">S$</span>${fmt(totExp)}</span></div></div><div class="dp-cats">`;
-        h+=entries.map(([k,o])=>{const c=catDef(k);const pct=Math.round(o.v/(totExp||1)*100);return `<div class="dp-catrow"><span class="ci" style="background:${soft(c.c)}">${c.i}</span><span class="nm">${c.n}</span><span class="pc">${pct}% · ${cnt[k]}笔</span><span class="vv">${fmt(o.v)}</span></div>`;}).join('')+'</div>';
+        const entries=Object.entries(by).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);
+        const posBy={};let posTot=0;entries.forEach(([k,o])=>{if(o.v>0){posBy[k]=o;posTot+=o.v;}});   // 环形只画正数
+        h+=`<div class="donut sm"><svg viewBox="0 0 42 42">${donutSegs(posBy,posTot||1)}</svg><div class="ctr"><span class="l">当天支出</span><span class="v">${totExp<0?'−':''}<span class="s">S$</span>${fmt(Math.abs(totExp))}</span></div></div><div class="dp-cats">`;
+        h+=entries.map(([k,o])=>{const c=catDef(k);const neg=o.v<0;const pct=Math.round(o.v/(totExp||1)*100);return `<div class="dp-catrow${neg?' neg':''}"><span class="ci" style="background:${soft(c.c)}">${c.i}</span><span class="nm">${c.n}</span><span class="pc">${neg?'退款抵扣':`${pct}% · ${cnt[k]||0}笔`}</span><span class="vv">${neg?'−'+fmt(-o.v):fmt(o.v)}</span></div>`;}).join('')+'</div>';
       }
       if(inc)h+=`<div class="dp-inc${hasExp?'':' solo'}">💰 当天收入<b>+S$${fmt(inc)}</b></div>`;
       h+='</div>';
@@ -5353,8 +5369,8 @@ function dayPeekMoney(k){
   const rows=DATA.filter(x=>isoDay(x.ts)===k).map(x=>[sgtHM(x.ts),x])
     .sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0).map(p=>p[1]);
   if(!rows.length)return `<div class="dpempty">这天没有花钱</div>`;
-  const exp=rows.filter(r=>!isInc(r)),inc=rows.filter(isInc);
-  const totE=exp.reduce((s,r)=>s+sgdOf(r),0),totI=inc.reduce((s,r)=>s+sgdOf(r),0);
+  const exp=rows.filter(r=>!isInc(r)),inc=rows.filter(isNetInc);   // v11.60 收入不含退款
+  const totE=rows.filter(isSpend).reduce((s,r)=>s+netOf(r),0),totI=inc.reduce((s,r)=>s+sgdOf(r),0);   // 当天支出 − 当天退款
   /* v9.90 四栏：时间 | 分类胶囊(图标+名字) | 商家名+副行 | 金额。
      ⚠️ 分类名字从副行**提到胶囊里** —— 以前副行是「餐饮 · 午餐 · PayLah!」挤成一条灰字，
         分类是最重要的那个词却跟付款方式一样小。现在副行只留「子分类 · 付款方式」。
@@ -5368,7 +5384,7 @@ function dayPeekMoney(k){
       +`<div class="dpname"><div class="t">${esc(r.merchant||c.n)}</div>${meta?`<div class="loc">${esc(meta)}</div>`:''}</div>`
       +`<div class="dpamt${plus?' inc':''}">${plus?'+':'-'}<span class="cs">${esc(curSym(r.currency))}</span>${fmt(r.amount)}</div></div>`;
   }).join('');
-  h+=`<div class="dpspend">当天支出 · <b>S$${fmt(totE)}</b>（${exp.length} 笔）${totI?`　·　收入 <b>+S$${fmt(totI)}</b>`:''}</div>`;
+  h+=`<div class="dpspend">当天支出 · <b>${sgdSigned(totE)}</b>（${exp.length} 笔）${totI?`　·　收入 <b>+S$${fmt(totI)}</b>`:''}</div>`;
   return h;
 }
 /* 事项模式：当天 summary。跨天的排前面，其余按开始时间。 */
@@ -6217,17 +6233,17 @@ function dlBlob(name,text,mime){
 function exportExcel(){
   const rows=monthRows();const mLabel=viewMonth.getFullYear()+'-'+String(viewMonth.getMonth()+1).padStart(2,'0');
   const {exp,inc,oth}=monthTotals(rows);
-  const expRows=rows.filter(r=>!isInc(r));const {by,cnt}=catAgg(expRows);
-  const sum=[[mLabel+' 花费汇总（外币已折算 SGD）'],[],['本月支出(SGD)',exp],['本月收入(SGD)',inc],['结余(SGD)',inc-exp],['笔数',rows.length]];
+  const expRows=rows.filter(r=>!isInc(r)),spendRows=rows.filter(isSpend);const {by,cnt}=catAgg(spendRows);   // v11.60 分类 / 付款方式都扣退款
+  const sum=[[mLabel+' 花费汇总（外币已折算 SGD）'],[],['本月支出(SGD)',exp],['本月收入(SGD)',inc],['结余(SGD)',inc-exp],['笔数',expRows.length]];
   /* v9.94 每个用到的外币各一行，含当时用的汇率 —— 对账时看得出来是用哪个汇率换的 */
   Object.keys(oth).sort().forEach(c=>{if(oth[c])sum.push(['其中 '+c+' 原币',oth[c],'汇率',(FX[c]>0?FX[c]:'（无汇率，按1:1）')]);});
   sum.push([],['分类','金额(SGD)','笔数','占比']);
-  Object.entries(by).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>sum.push([catDef(k).n,o.v,cnt[k],Math.round(o.v/(exp||1)*100)+'%']));
+  Object.entries(by).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>sum.push([catDef(k).n,o.v,cnt[k]||0,o.v<0?'退款抵扣':Math.round(o.v/(exp||1)*100)+'%']));
   const bigX=expRows.length?expRows.reduce((a,b)=>sgdOf(b)>sgdOf(a)?b:a):null;   /* v9.26 速览：最大一笔 */
   if(bigX)sum.push([],['最大一笔(SGD)',sgdOf(bigX),catDef(catKey(bigX)).n,bigX.merchant||'']);
-  const pg={};for(const r of expRows){const pk=payKey(r);(pg[pk]||(pg[pk]={v:0,n:0}));pg[pk].v+=sgdOf(r);pg[pk].n++;}   /* v9.26 按付款方式 */
+  const pg={};for(const r of spendRows){const pk=payKey(r);(pg[pk]||(pg[pk]={v:0,n:0}));pg[pk].v+=netOf(r);if(!isOffset(r))pg[pk].n++;}   /* v9.26 按付款方式 · v11.60 扣退款 */
   sum.push([],['付款方式','金额(SGD)','笔数','占比']);
-  Object.entries(pg).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>sum.push([k,o.v,o.n,Math.round(o.v/(exp||1)*100)+'%']));
+  Object.entries(pg).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v).forEach(([k,o])=>sum.push([k,o.v,o.n,o.v<0?'退款抵扣':Math.round(o.v/(exp||1)*100)+'%']));
   const det=[['日期','时间','类型','分类','商家/备注','币种','金额','来源']];
   rows.slice().reverse().forEach(r=>{const info=catInfo(r);
     det.push([isoDay(r.ts),sgtHM(r.ts),isInc(r)?'收入':'支出',info.n,r.merchant||'',r.currency,r.amount,r.source||'manual']);});
@@ -6247,18 +6263,19 @@ function exportExcel(){
 function buildReport(){
   const rows=monthRows();const mLabel=viewMonth.getFullYear()+'年'+(viewMonth.getMonth()+1)+'月';
   const {exp,inc,oth}=monthTotals(rows);
-  const expRows=rows.filter(r=>!isInc(r));const {by,cnt}=catAgg(expRows);
+  const expRows=rows.filter(r=>!isInc(r)),spendRows=rows.filter(isSpend);const {by,cnt}=catAgg(spendRows);   // v11.60 跟首页同口径
   let h=`<div class="rp-title">花费报表 · ${mLabel}</div><div class="rp-sub">${CONFIG.APP_NAME} · 生成于 ${new Date().toLocaleString('zh-CN')}</div>`;
-  h+=`<div class="rp-sum"><div><span>支出</span><b>S$${fmt(exp)}</b></div><div><span>收入</span><b>S$${fmt(inc)}</b></div><div><span>结余</span><b>S$${fmt(inc-exp)}</b></div><div><span>笔数</span><b>${rows.length}</b></div></div>`;
+  h+=`<div class="rp-sum"><div><span>支出</span><b>S$${fmt(exp)}</b></div><div><span>收入</span><b>S$${fmt(inc)}</b></div><div><span>结余</span><b>S$${fmt(inc-exp)}</b></div><div><span>笔数</span><b>${expRows.length}</b></div></div>`;
   const _othk=Object.keys(oth).filter(c=>oth[c]);
   if(_othk.length)h+=`<div class="rp-oth">另：${_othk.map(c=>esc(curSym(c))+' '+fmt(oth[c])).join('　')}</div>`;
-  const ents=Object.entries(by).sort((a,b)=>b[1].v-a[1].v);
+  const ents=Object.entries(by).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);
+  const sv=v=>v<0?'−'+fmt(-v):fmt(v);
   if(ents.length){h+='<div class="rp-sec">分类（SGD 支出）</div><table class="rp-tb"><tr><th>分类</th><th>金额</th><th>笔数</th><th>占比</th></tr>';
-    ents.forEach(([k,o])=>{h+=`<tr><td>${catDef(k).n}</td><td>${fmt(o.v)}</td><td>${cnt[k]}</td><td>${Math.round(o.v/(exp||1)*100)}%</td></tr>`;});h+='</table>';}
-  const pg={};for(const r of expRows){const pk=payKey(r);(pg[pk]||(pg[pk]={v:0,n:0}));pg[pk].v+=sgdOf(r);pg[pk].n++;}   /* v9.26 按付款方式 */
-  const pents=Object.entries(pg).sort((a,b)=>b[1].v-a[1].v);
+    ents.forEach(([k,o])=>{h+=`<tr${o.v<0?' class="neg"':''}><td>${catDef(k).n}</td><td>${sv(o.v)}</td><td>${cnt[k]||0}</td><td>${o.v<0?'退款抵扣':Math.round(o.v/(exp||1)*100)+'%'}</td></tr>`;});h+='</table>';}
+  const pg={};for(const r of spendRows){const pk=payKey(r);(pg[pk]||(pg[pk]={v:0,n:0}));pg[pk].v+=netOf(r);if(!isOffset(r))pg[pk].n++;}   /* v9.26 按付款方式 · v11.60 扣退款 */
+  const pents=Object.entries(pg).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);
   if(pents.length){h+='<div class="rp-sec">按付款方式（SGD 支出）</div><table class="rp-tb"><tr><th>方式</th><th>金额</th><th>笔数</th><th>占比</th></tr>';
-    pents.forEach(([k,o])=>{h+=`<tr><td>${esc(k)}</td><td>${fmt(o.v)}</td><td>${o.n}</td><td>${Math.round(o.v/(exp||1)*100)}%</td></tr>`;});h+='</table>';}
+    pents.forEach(([k,o])=>{h+=`<tr${o.v<0?' class="neg"':''}><td>${esc(k)}</td><td>${sv(o.v)}</td><td>${o.n}</td><td>${o.v<0?'退款抵扣':Math.round(o.v/(exp||1)*100)+'%'}</td></tr>`;});h+='</table>';}
   h+='<div class="rp-sec">全部明细（'+rows.length+' 笔）</div><table class="rp-tb"><tr><th>日期</th><th>类型·分类</th><th>商家/备注</th><th>金额</th></tr>';
   rows.forEach(r=>{const info=catInfo(r);h+=`<tr><td>${isoDay(r.ts).slice(5)}</td><td>${isInc(r)?'收':'支'}·${info.n}</td><td>${esc(r.merchant||'')}</td><td>${isInc(r)?'+':'-'}${esc(curSym(r.currency))}${fmt(r.amount)}</td></tr>`;});
   h+='</table>';
@@ -7495,20 +7512,28 @@ function buildDetailBar(){
   el.style.display='flex';
   el.innerHTML=te.map(([,o])=>`<i style="width:${(o.v/tt*100).toFixed(2)}%;background:${o.c}"></i>`).join('');
   if(leg)leg.innerHTML=te.map(([k,o])=>{const nm=k==='__other__'?'其他':catDef(k,'expense').n;
-    return `<span class="lg"><span class="lgd" style="background:${o.c}"></span>${esc(nm)} ${Math.round(o.v/tt*100)}%</span>`;}).join('');
+    return `<span class="lg"><span class="lgd" style="background:${o.c}"></span>${esc(nm)} ${Math.round(o.v/tt*100)}%</span>`;}).join('')
+    +Object.entries(by).filter(([,o])=>o.v<-0.005).sort((a,b)=>b[1].v-a[1].v).map(([k,o])=>   // v11.60 负数分类：条不画，图例最底列出
+      `<span class="lg neg"><span class="lgd" style="background:${o.c}"></span>${esc(catDef(k,'expense').n)} ${sgdSigned(o.v)}</span>`).join('');
 }
 /* 按商家：本月支出按商家汇总，带笔数/均价/占比，去 4 次以上标「本月常去」；图标借它最常归的分类 */
 function buildByMerchant(){
   const el=document.getElementById('merchList');if(!el)return;
-  const rows=DATA.filter(x=>sameMonth(x.ts)&&!isInc(x));
+  /* v11.60 退款从同名商家（trim 后）扣；扣到刚好 0 的不列；扣成负数的也列（最底、灰字、负数）。
+     占比分母 = 当月净额（= hero 大数字）；笔数 / 均价的笔数只数支出 → 各行加起来 = hero。 */
+  const rows=DATA.filter(x=>sameMonth(x.ts)&&isSpend(x));
   if(!rows.length){el.innerHTML='<div class="gdhint" style="text-align:center;padding:22px 0;color:var(--muted);font-size:13px">本月还没有支出</div>';return;}
   const g={};let tot=0;
   rows.forEach(r=>{const mn=(r.merchant||'').trim()||'（未标商家）';const o=g[mn]||(g[mn]={v:0,c:0,cats:{}});
-    o.v+=sgdOf(r);o.c++;tot+=sgdOf(r);const ck=catKey(r);o.cats[ck]=(o.cats[ck]||0)+1;});
-  const ents=Object.entries(g).sort((a,b)=>b[1].v-a[1].v);
+    const v=netOf(r);o.v+=v;tot+=v;const ck=catKey(r);
+    if(isOffset(r)){if(!o.ref)o.ref=ck;}else{o.c++;o.cats[ck]=(o.cats[ck]||0)+1;}});
+  const ents=Object.entries(g).filter(([,o])=>Math.abs(o.v)>0.005).sort((a,b)=>b[1].v-a[1].v);
   el.innerHTML=ents.map(([mn,o])=>{
-    const topCat=Object.entries(o.cats).sort((a,b)=>b[1]-a[1])[0][0];const c=catDef(topCat,'expense');
-    const avg=o.v/o.c,pct=Math.round(o.v/(tot||1)*100),freq=o.c>=4?' · 本月常去':'';
+    const tc=Object.entries(o.cats).sort((a,b)=>b[1]-a[1])[0];const c=catDef(tc?tc[0]:o.ref,'expense');
+    if(o.v<0)return `<div class="merchrow neg" style="--mc:${c.c}"><div class="mi" style="background:${soft(c.c)}">${c.i}</div>`+
+      `<div class="mm"><div class="mmn">${esc(mn)}</div><div class="mms">退款抵扣${o.c?` · ${o.c}笔`:''}</div></div>`+
+      `<div class="mmv">${sgdSigned(o.v)}</div></div>`;
+    const avg=o.c?o.v/o.c:o.v,pct=Math.round(o.v/(tot||1)*100),freq=o.c>=4?' · 本月常去':'';
     return `<div class="merchrow" style="--mc:${c.c}"><div class="mi" style="background:${soft(c.c)}">${c.i}</div>`+
       `<div class="mm"><div class="mmn">${esc(mn)}</div><div class="mms">${o.c}笔 · 均 S$${fmt(avg)} · 占 ${pct}%${freq}</div></div>`+
       `<div class="mmv">S$${fmt(o.v)}</div></div>`;}).join('');
