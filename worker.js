@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.43";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.44";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -1456,6 +1456,7 @@ export default {
 
   /* ---------------- API 入口 ---------------- */
   async fetch(request, env) {
+    if (/^\/mcp\/?$/.test(new URL(request.url).pathname)) return mcpHandle(request, env);   // v10.44 只读 MCP：排在 CORS / ensureSchema（会写库）之前分流 → /mcp 零写入、不吃 APP_TOKEN（见档尾）
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
     try { await ensureSchema(env); }
@@ -5081,4 +5082,502 @@ async function ingestRaw(env, raw, from, subject, opts) {
   const hardFail = saved === 0 && notes.some((n) => n.indexOf("存不进去") >= 0);
   await logMail(hardFail ? "unparsed" : "parsed", summary, hashList(rows));
   return { parsed: rows.length, saved, rows: savedRows };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════════════════
+   v10.44 只读 MCP 端点 /mcp —— 让 Claude（claude.ai「自订 connector」）读记账【汇总】
+   ───────────────────────────────────────────────────────────────────────────────────────
+   【规矩】（validation §M 守着，改这一块前先读）
+   ① 只读：这一块从头到尾只有 SELECT。所有查询都经过 mcpReadOnlyDB()，它只放行「单句、SELECT 开头」，
+      其他一律当场 throw。/mcp 在 fetch 第一行就分流走，排在 ensureSchema（会写库）前面 → 零写入。
+   ② 只回汇总：绝不回商家名、收款人、参考号/hash、卡号、raw、备注、事项 note/url/地点、token。
+      商家名只在 SQL 里「分类栏是空的」那几行才拿出来，交给 mcpCatKey 判断分类，判断完就丢，不进回传。
+   ③ 数字必须跟 app（index.html）一模一样：下面每个算法都是照 app 的函式逐行搬的，注解写了出处。
+      app 改了算法，这里要一起改；validation §M 会在真浏览器里跑 app 对答案。
+   ④ 时区一律 SGT（+08:00）；金额一律照 app 的 sgdOf 换成 SGD（汇率表 = app 拿到的同一份 app_settings.fx）。
+   ⑤ 验证：Authorization: Bearer <MCP_TOKEN>（Cloudflare secret，≥32 字元，跟 APP_TOKEN 分开；
+      外泄也只能读汇总，写不了、看不到明细）。没设 / 太短 → 503，整个 /mcp 关着。
+   ⑥ 协议：MCP Streamable HTTP，只收 POST（JSON-RPC），回 application/json；其他 HTTP 方法一律 405（不提供 SSE）。
+      不留 session（每个请求独立）。
+   ═══════════════════════════════════════════════════════════════════════════════════════ */
+const MCP_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];   // 第一个 = 最新；客户端要的在清单里就照它
+const MCP_MIN_TOKEN = 32;
+const MCP_MAX_BODY = 64 * 1024;
+
+/* ---- app 的常数：照抄 index.html，一个值都不准自己改（validation 会逐项比对）---- */
+const MCP_APP_FX_DEF = { SGD: 1, USD: 1.35, MYR: 0.30, CNY: 0.18, TWD: 0.041, VND: 0.000051, MOP: 0.167, BND: 1 };   // app FX_DEF
+const MCP_APP_FX_APPROX = ["TWD", "VND", "MOP", "BND"];                                                                  // app FX_APPROX
+const MCP_APP_GENERIC = ["PAYLAH TRANSFER", "PAYLAH WALLET", "PAYLAH", "TRANSFER", "MANUAL", ""];                         // app GENERIC（不是 worker 那份）
+const MCP_APP_CAT_DEF = { food: "餐饮", fruit: "水果", snack: "零食", beauty: "美妆", daily: "日用", shop: "购物", transport: "交通",
+  fun: "娱乐", home: "家用", reno: "装修", travel: "旅游", health: "医疗", other: "其他" };                                 // app CAT_DEF 的 key → 名字
+const MCP_APP_INC_DEF = { salary: "工资", bonus: "奖金", invest: "理财", incother: "其他" };                              // app INC_DEF
+const MCP_APP_FALLBACK = "其他";                                                                                          // app FALLBACK.n
+const MCP_APP_REP_MAX = 400;                                                                                              // app REP_MAX
+
+/* ---- 只读 DB：只放行单句 SELECT。任何其他语句当场 throw（第二道保险；第一道是这一块根本没写别的）---- */
+function mcpReadOnlyDB(db) {
+  return {
+    prepare(sql) {
+      const s = String(sql || "");
+      if (!/^\s*SELECT\b/i.test(s) || s.indexOf(";") >= 0) throw new Error("mcp: read-only — only a single SELECT is allowed");
+      return db.prepare(s);
+    },
+  };
+}
+
+/* ---- SGT 日期工具：跟 app 的 isoDayD / dayIdx / idxDay / dayAdd / dayWd / daySpan 同一个算法 ---- */
+const mcpDay = (ms) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);                  // app isoDayD
+const mcpDayIdx = (k) => Math.round(Date.parse(k + "T00:00:00+08:00") / 86400000);            // app dayIdx
+const mcpIdxDay = (i) => mcpDay(i * 86400000);                                                // app idxDay
+const mcpDayAdd = (k, n) => mcpIdxDay(mcpDayIdx(k) + n);                                      // app dayAdd（SGT 没有夏令时 → 等同）
+const mcpDayWd = (k) => ((mcpDayIdx(k) % 7) + 7 + 4) % 7;                                     // app dayWd（周日=0）
+const mcpDaySpan = (a, b) => Math.max(1, mcpDayIdx(b) - mcpDayIdx(a) + 1);                    // app daySpan
+const mcpEvEnd = (e) => (e.end && e.end > e.day) ? e.end : e.day;                             // app evEnd
+const mcpMonthOk = (m) => typeof m === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(m);
+function mcpMonthAdd(m, n) {
+  const t = (+m.slice(0, 4)) * 12 + (+m.slice(5, 7) - 1) + n;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, "0")}`;
+}
+const mcpDim = (m) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).getUTCDate();
+/* 金额显示：跟 app 的 fmt（toLocaleString 2 位小数）同一种四舍五入 */
+const MCP_NF2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
+const mcpR2 = (x) => { const v = Number(MCP_NF2.format(Number(x) || 0)); return v === 0 ? 0 : v; };
+const mcpFmt = (x) => new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(x) || 0);   // app fmt 的字样
+
+/* ts → SGT 日期（SQL 版，跟 app 的 isoDay 一致）：
+   · 带时区（+08:00 / -05:00 / Z）或只有日期 → 换成 SGT 再取日期（SQLite 跟 JS 解析结果一样，实测过）
+   · 没写时区的「日期+时间」→ JS 当本地时间（你的手机在新加坡 = SGT），SQLite 却当 UTC → 这种直接取它写的日期 */
+const MCP_SGT_DAY = "(CASE WHEN ts GLOB '*[+-][0-9][0-9]:[0-9][0-9]' OR ts GLOB '*[Zz]' OR length(ts) = 10 " +
+  "THEN strftime('%Y-%m-%d', ts, '+8 hours') ELSE strftime('%Y-%m-%d', ts) END)";
+
+/* ---- 读 app 用到的设定：分类 / 预算 / 汇率 / 商家记忆（全部只读）---- */
+async function mcpCtx(db) {
+  const st = await db.prepare("SELECT k, v FROM app_settings WHERE k IN ('categories', 'budgets', 'fx')").all();
+  /** @type {any} */ let cats = null;
+  /** @type {any} */ let bud = {};
+  /** @type {any} */ let fxj = null;
+  for (const r of (st && st.results) || []) {
+    try {
+      const v = JSON.parse(r.v);
+      if (r.k === "categories") cats = v;
+      else if (r.k === "budgets") { if (v && typeof v === "object") bud = v; }   // app：s.budgets 是 object 才用
+      else if (r.k === "fx") fxj = v;
+    } catch (e) {}
+  }
+  /* app normCats + applyCats：名字消毒（拿掉 <>"&）、没名字的丢掉；整组一个都没有才退回预设那套 */
+  /** @param {any} o */
+  const norm = (o) => {
+    /** @type {Record<string, string>} */ const out = {};
+    for (const [k, v] of Object.entries(o || {})) {
+      if (!v || !(/** @type {any} */ (v)).n) continue;
+      const n = String((/** @type {any} */ (v)).n).replace(/[<>"&]/g, "").trim();
+      if (n) out[k] = n;
+    }
+    return out;
+  };
+  const e = norm(cats && cats.expense), i = norm(cats && cats.income);
+  /** @type {Record<string, string>} */ const RULES = {};
+  const rr = await db.prepare("SELECT merchant_key, category FROM merchant_rules").all();
+  for (const x of (rr && rr.results) || []) if (x && x.merchant_key != null) RULES[x.merchant_key] = x.category;
+  return {
+    CAT: Object.keys(e).length ? e : { ...MCP_APP_CAT_DEF },
+    INC: Object.keys(i).length ? i : { ...MCP_APP_INC_DEF },
+    /* app：FX = {...FX_DEF, ...(/api/fx 回的).rates}；/api/fx 回的就是 app_settings.fx 这份 */
+    FX: { ...MCP_APP_FX_DEF, ...((fxj && fxj.rates && typeof fxj.rates === "object") ? fxj.rates : {}) },
+    fxDate: (fxj && fxj.date) || null,
+    BUD: bud,
+    RULES,
+  };
+}
+
+/* ---- app catKey（逐行照搬）：退款抵扣 → 它选的支出分类；收入 → 收入分类；支出 → 存的分类 → 商家记忆 → 关键字 ---- */
+function mcpCatKey(g, ctx) {
+  if (g.type === "income") {
+    if (g.off) return (g.category && ctx.CAT[g.category]) ? g.category : "other";
+    return (g.category && ctx.INC[g.category]) ? g.category : "incother";
+  }
+  if (g.category && ctx.CAT[g.category]) return g.category;
+  const k = merchantKey(g.m);
+  if (MCP_APP_GENERIC.indexOf((k || "").toUpperCase().trim()) < 0) {          // app isGeneric / ruleOf
+    const c = ctx.RULES[k];
+    if (c && ctx.CAT[c]) return c;
+  }
+  return catKeyword(g.m);                                                    // = app classifyKeyword（validation 逐个比对过）
+}
+/* app catDef(k, catSetType(r)).n：退款抵扣用支出那套；查不到 → 「其他」 */
+const mcpCatName = (k, isIncSet, ctx) => (isIncSet ? ctx.INC[k] : ctx.CAT[k]) || MCP_APP_FALLBACK;
+/* app sgdOf：有汇率就乘；没汇率按 1:1，并记下是哪个币（app 的 FX_MISS） */
+function mcpSgd(amt, cur, ctx, miss) {
+  const rate = ctx.FX[cur];
+  if (typeof rate === "number" && rate > 0) return amt * rate;
+  if (cur && cur !== "SGD") miss.add(cur);
+  return amt;
+}
+
+/* ---- 在 D1 里直接聚合：按 (SGT 日期, 类型, 抵扣, 分类, 币种) 加总；
+        只有「支出、而且分类栏空/无效」的那几行才多按商家名分组（mcpCatKey 要用它判断分类，用完就丢）。---- */
+async function mcpRows(db, ctx, from, to) {
+  const lo = mcpDayAdd(from, -1), hi = mcpDayAdd(to, 2);     // 字串粗筛：时区最多差一天，前后各多留一天，下面再用 SGT 日期精确筛
+  const rs = await db.prepare(
+    "SELECT d, type, off, category, currency, m, SUM(amount) AS amt, COUNT(*) AS n FROM (" +
+    " SELECT " + MCP_SGT_DAY + " AS d, COALESCE(type, 'expense') AS type, COALESCE(offset, 0) AS off, category, currency," +
+    " CASE WHEN COALESCE(type, 'expense') <> 'income' AND (category IS NULL OR category NOT IN (SELECT value FROM json_each(?)))" +
+    " THEN merchant END AS m, amount" +
+    " FROM expenses WHERE ts >= ? AND ts < ?" +
+    ") WHERE d >= ? AND d <= ? GROUP BY d, type, off, category, currency, m"
+  ).bind(JSON.stringify(Object.keys(ctx.CAT)), lo, hi, from, to).all();
+  return ((rs && rs.results) || []).map((x) => ({
+    d: String(x.d), type: x.type, off: !!x.off, category: x.category, currency: x.currency,
+    m: x.m == null ? null : String(x.m), amt: Number(x.amt) || 0, n: Number(x.n) || 0,
+  }));
+}
+
+/* ───────────── 工具 ① get_month_summary：app 首页 hero + 「vs 上月同期」胶囊 + 明细里的分类列表 ───────────── */
+async function mcpMonthSummary(db, month) {
+  const ctx = await mcpCtx(db), miss = new Set();
+  const today = mcpDay(Date.now()), cur = today.slice(0, 7), prev = mcpMonthAdd(month, -1);
+  const all = await mcpRows(db, ctx, prev + "-01", month + "-" + String(mcpDim(month)).padStart(2, "0"));
+  const inM = all.filter((g) => g.d.slice(0, 7) === month), inP = all.filter((g) => g.d.slice(0, 7) === prev);
+  const S = (g) => mcpSgd(g.amt, g.currency, ctx, miss);
+  const key = (g) => mcpCatKey(g, ctx);
+
+  /* app updateHeader：支出 − 退款抵扣；收入不含抵扣；笔数 = 当月所有笔；原币小计 */
+  const hero = (gs) => {
+    let exp = 0, inc = 0, cnt = 0; /** @type {Record<string, number>} */ const per = {};
+    for (const g of gs) {
+      cnt += g.n;
+      const v = S(g), c = g.currency || "SGD";
+      if (g.type === "income") { if (g.off) { exp -= v; per[c] = (per[c] || 0) - g.amt; } else inc += v; continue; }
+      exp += v; per[c] = (per[c] || 0) + g.amt;
+    }
+    return { exp, inc, cnt, per };
+  };
+  const H = hero(inM), HP = hero(inP);
+  const byCurrency = Object.keys(H.per).filter((c) => H.per[c] > 0)
+    .sort((a, b) => a === "SGD" ? -1 : b === "SGD" ? 1 : (H.per[b] * (ctx.FX[b] || 1)) - (H.per[a] * (ctx.FX[a] || 1)))
+    .map((c) => {
+      const rate = ctx.FX[c], ok = typeof rate === "number" && rate > 0;
+      return { currency: c, amount: mcpR2(H.per[c]), sgd: ok ? mcpR2(c === "SGD" ? H.per[c] : H.per[c] * rate) : null,
+        approximate_rate: MCP_APP_FX_APPROX.indexOf(c) >= 0, no_rate: !ok };
+    });
+
+  /* app buildHeroChip / catPrevSamePeriod 的「同期」口径：当月 → 上月只算到今天同一天；其他月 → 上月整月 */
+  const isCur = month === cur, prevDim = mcpDim(prev);
+  const todaySg = parseInt(today.slice(8, 10), 10) || prevDim;
+  const cutDay = isCur ? Math.min(todaySg, prevDim) : prevDim;
+  const samePeriod = isCur && todaySg <= prevDim;
+  const prevCut = inP.filter((g) => g.type !== "income" && parseInt(g.d.slice(8, 10), 10) <= cutDay);   // app monthsIn = 非收入
+  const prevNum = +prev.slice(5, 7);
+
+  /** @type {any} */ let vsLast = null;
+  if (inM.length) {
+    const nowExp = inM.filter((g) => g.type !== "income");
+    const expNow = nowExp.reduce((s, g) => s + S(g), 0), lastExp = prevCut.reduce((s, g) => s + S(g), 0);
+    if (lastExp > 0) {
+      const d = expNow - lastExp, pc = Math.round(d / lastExp * 100), up = d > 0;
+      const lab = samePeriod ? prevNum + "月同期" : prevNum + "月";
+      /** @type {Record<string, number>} */ const nowBy = {};
+      /** @type {Record<string, number>} */ const preBy = {};
+      for (const g of nowExp) { const n = mcpCatName(key(g), false, ctx); nowBy[n] = (nowBy[n] || 0) + S(g); }
+      for (const g of prevCut) { const n = mcpCatName(key(g), false, ctx); preBy[n] = (preBy[n] || 0) + S(g); }
+      let topK = "", topD = up ? 0 : 1e9;
+      new Set([...Object.keys(nowBy), ...Object.keys(preBy)]).forEach((k) => {
+        const dd = (nowBy[k] || 0) - (preBy[k] || 0);
+        if (up) { if (dd > topD) { topD = dd; topK = k; } } else { if (dd < topD) { topD = dd; topK = k; } }
+      });
+      const tail = topK ? ("· " + (up ? "多出来的在 " : "省下来在 ") + topK) : "";
+      vsLast = {
+        label: lab, compared_through_day: cutDay, this_month_spent: mcpR2(expNow), last_month_spent: mcpR2(lastExp),
+        change_amount: mcpR2(d), change_pct: pc,
+        biggest_change_category: topK ? { name: topK, change_amount: mcpR2(topD) } : null,
+        app_chip: pc === 0 ? null : ((up ? "+" : "−") + Math.abs(pc) + "% vs " + lab + (tail ? " " + tail : "")),   // app 0% 时不显示
+        note: "Same as the app's chip: gross spending (refunds not deducted) vs last month up to the same day.",
+      };
+    }
+  }
+
+  /* app buildCats：支出 + 退款抵扣（负数，跟着减）；金额 > 0.005 才列；占比 = 四舍五入；笔数不算退款 */
+  /** @type {Record<string, number>} */ const by = {};
+  /** @type {Record<string, number>} */ const cnt = {};
+  for (const g of inM) {
+    if (g.type === "income" && !g.off) continue;
+    const k = key(g);
+    by[k] = (by[k] || 0) + S(g) * (g.off ? -1 : 1);
+    if (!g.off) cnt[k] = (cnt[k] || 0) + g.n;
+  }
+  const entries = Object.entries(by).filter(([, v]) => v > 0.005).sort((a, b) => b[1] - a[1]);
+  const tot = entries.reduce((s, [, v]) => s + v, 0);
+  /** @type {Record<string, number>} */ const prevBy = {};
+  for (const g of prevCut) { const k = key(g); prevBy[k] = (prevBy[k] || 0) + S(g); }   // app catPrevSamePeriod
+  const categories = entries.map(([k, v]) => {
+    const pv = prevBy[k] || 0;
+    /** @type {any} */ let delta = null;
+    if (pv > 0) {                                                                       // app catDeltaChip
+      const pc = Math.round((v - pv) / pv * 100), up = pc > 0;
+      let lbl;
+      if (pc === 0) lbl = "持平";
+      else if (up && pc >= 400) { const mm = v / pv; lbl = "↑" + (mm >= 10 ? Math.round(mm) : mm.toFixed(1)) + "×"; }
+      else lbl = (up ? "↑" : "↓") + Math.abs(pc) + "%";
+      delta = { last_month_same_period: mcpR2(pv), change_pct: pc, app_label: lbl };
+    }
+    const lim = +ctx.BUD[k];
+    /** @type {any} */ let budget = null;
+    if (lim > 0) {                                                                      // app budTag
+      const r = v / lim, over = v > lim;
+      budget = { limit: mcpR2(lim), used_pct: Math.round(r * 100), status: over ? "over" : (r >= 0.8 ? "warning" : "ok"),
+        remaining: mcpR2(lim - v), app_label: (over ? "超 S$" + mcpFmt(v - lim) : "剩 S$" + mcpFmt(lim - v)) + " · " + Math.round(r * 100) + "%" };
+    }
+    return { key: k, name: mcpCatName(k, false, ctx), amount: mcpR2(v), share_pct: Math.round(v / (tot || 1) * 100),
+      count: cnt[k] || 0, vs_last_month: delta, budget };
+  });
+
+  return {
+    month, currency: "SGD", timezone: "Asia/Singapore (+08:00)",
+    total_spent: mcpR2(H.exp),                       // = app 首页大数字（支出 − 退款抵扣）
+    income_total: mcpR2(H.inc),                      // = app「收入」（不含退款抵扣）
+    balance: mcpR2(H.inc - H.exp),                   // = app「结余」
+    transaction_count: H.cnt,                        // = app「笔数」（当月所有笔，含收入）
+    by_currency: byCurrency,
+    categories,
+    previous_month: { month: prev, total_spent: mcpR2(HP.exp), income_total: mcpR2(HP.inc) },
+    vs_last_month: vsLast,
+    fx: { rates_date: ctx.fxDate, missing_rate_currencies: [...miss].sort(),
+      note: miss.size ? "Currencies without a rate are counted 1:1, same as the app." : undefined },
+  };
+}
+
+/* ───────────── 工具 ② get_budget_status：app 预算页（budRender 各分类 + budDashRender 总卡）───────────── */
+async function mcpBudgetStatus(db, month) {
+  const ctx = await mcpCtx(db), miss = new Set();
+  const today = mcpDay(Date.now());
+  const rows = await mcpRows(db, ctx, month + "-01", month + "-" + String(mcpDim(month)).padStart(2, "0"));
+  /* app 的预算是拿「当月所有笔」跑 catAgg（含普通收入 → 落在收入分类 key；退款抵扣记负数）——照做 */
+  /** @type {Record<string, number>} */ const by = {};
+  for (const g of rows) { const k = mcpCatKey(g, ctx); by[k] = (by[k] || 0) + mcpSgd(g.amt, g.currency, ctx, miss) * (g.type === "income" && g.off ? -1 : 1); }
+  const status = (r) => r >= 1 ? "over" : (r >= 0.8 ? "warning" : "ok");                // app budCol 的三档
+  const items = [];
+  for (const [k, name] of Object.entries(ctx.CAT)) {                                    // app budRender：照分类表顺序，只列有设上限的
+    const lim = +ctx.BUD[k] || 0;
+    if (!(lim > 0)) continue;
+    const spent = by[k] || 0, r = spent / lim;
+    items.push({ key: k, name, limit: mcpR2(lim), spent: mcpR2(spent), remaining: mcpR2(lim - spent),
+      used_pct: Math.round(r * 100), status: status(r) });
+  }
+  const budgeted = Object.keys(ctx.BUD).filter((k) => +ctx.BUD[k] > 0);                // app budDashRender
+  const totLim = budgeted.reduce((s, k) => s + +ctx.BUD[k], 0);
+  const totSpent = budgeted.reduce((s, k) => s + (by[k] || 0), 0);
+  const totR = totLim > 0 ? totSpent / totLim : 0;
+  return {
+    month, currency: "SGD", timezone: "Asia/Singapore (+08:00)",
+    day_of_month: today.slice(0, 7) === month ? +today.slice(8, 10) : null, days_in_month: mcpDim(month),
+    items,
+    total: budgeted.length ? { limit: mcpR2(totLim), spent: mcpR2(totSpent), remaining: mcpR2(totLim - totSpent),
+      used_pct: Math.round(totR * 100), status: status(totR) } : null,
+    note: budgeted.length ? undefined : "No budgets set in the app.",
+  };
+}
+
+/* ───────────── 工具 ③ get_daily_totals：app 日历每一格的金额（支出 = 支出笔；收入 = 收入笔，含退款抵扣）───────────── */
+async function mcpDailyTotals(db, days) {
+  const ctx = await mcpCtx(db), miss = new Set();
+  const to = mcpDay(Date.now()), from = mcpDayAdd(to, -(days - 1));
+  const rows = await mcpRows(db, ctx, from, to);
+  /** @type {Record<string, {spent: number, income: number}>} */ const per = {};
+  for (const g of rows) {
+    const v = mcpSgd(g.amt, g.currency, ctx, miss), o = per[g.d] || (per[g.d] = { spent: 0, income: 0 });
+    if (g.type === "income") o.income += v; else o.spent += v;                         // app buildCalendar 的 perI / perE
+  }
+  const items = []; let sumS = 0, sumI = 0;
+  for (let i = 0; i < days; i++) {
+    const k = mcpDayAdd(from, i), o = per[k] || { spent: 0, income: 0 };
+    sumS += o.spent; sumI += o.income;
+    items.push({ date: k, spent: mcpR2(o.spent), income: mcpR2(o.income) });
+  }
+  return { from, to, days, currency: "SGD", timezone: "Asia/Singapore (+08:00)", items,
+    total_spent: mcpR2(sumS), total_income: mcpR2(sumI),
+    note: "Same as the app calendar: 'spent' is expenses only (refunds are not deducted); 'income' includes refunds." };
+}
+
+/* ───────────── 工具 ④ get_upcoming_events：app 日历的事项（你自己建的 + Google + ICS 订阅，都在 events 表）───────────── */
+/* app repOccurrences（逐行照搬）：重复规则 → 这段期间落在哪几天 */
+function mcpRepOcc(e, from, to) {
+  const r = e.rep; if (!r || !r.t) return [];
+  const until = r.until || null;
+  const span = Math.max(0, mcpDaySpan(e.day, mcpEvEnd(e)) - 1);
+  const lo = mcpDayAdd(from, -span);
+  /** @type {string[]} */ const out = [];
+  const int = Math.max(1, r.i || 1);
+  const ex = (r.ex && r.ex.length) ? r.ex : null;
+  const push = (k) => { if (k >= e.day && (!until || k <= until) && k >= lo && k <= to && !(ex && ex.includes(k)) && out.length < MCP_APP_REP_MAX) out.push(k); };
+  if (r.t === "day") {
+    const step = int;
+    let n = Math.max(0, Math.ceil((mcpDayIdx(lo) - mcpDayIdx(e.day)) / step));
+    for (; ; n++) { const k = mcpDayAdd(e.day, n * step); if (k > to || (until && k > until)) break; push(k); if (out.length >= MCP_APP_REP_MAX) break; }
+  } else if (r.t === "week") {
+    const days = (r.d && r.d.length) ? r.d.slice().sort() : [mcpDayWd(e.day)];
+    const anchor = mcpDayIdx(e.day) - mcpDayWd(e.day);
+    const step = int * 7;
+    let n = Math.max(0, Math.floor((mcpDayIdx(lo) - anchor) / step));
+    for (; ; n++) {
+      const wk = anchor + n * step;
+      if (wk > mcpDayIdx(to)) break;
+      days.forEach((wd) => push(mcpIdxDay(wk + wd)));
+      if (out.length >= MCP_APP_REP_MAX) break;
+    }
+  } else if (r.t === "month" || r.t === "year") {
+    const y0 = +e.day.slice(0, 4), m0 = +e.day.slice(5, 7) - 1, d0 = +e.day.slice(8, 10);
+    const stepM = (r.t === "year" ? 12 : 1) * int;
+    const monthsTo = (+to.slice(0, 4) - y0) * 12 + (+to.slice(5, 7) - 1 - m0);
+    for (let n = 0; ; n++) {
+      const mm = n * stepM; if (mm > monthsTo + stepM) break;
+      const dt = new Date(Date.UTC(y0, m0 + mm, 1));
+      const y = dt.getUTCFullYear(), m = dt.getUTCMonth();
+      const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+      if (d0 > dim) { if (out.length >= MCP_APP_REP_MAX) break; continue; }
+      push(`${y}-${String(m + 1).padStart(2, "0")}-${String(d0).padStart(2, "0")}`);
+      if (out.length >= MCP_APP_REP_MAX) break;
+    }
+  }
+  return out;
+}
+async function mcpUpcomingEvents(db, days) {
+  const from = mcpDay(Date.now()), to = mcpDayAdd(from, days - 1);
+  /* 只拿算得出「哪天、几点、标题」的栏位；note / url / 地点 / 提醒设定一律不读 */
+  const rs = await db.prepare(
+    "SELECT day, time, title, end_day, end_time, rep_type, rep_int, rep_days, rep_until, rep_ex, rep_mod, src FROM events" +
+    " WHERE (rep_type IS NOT NULL AND rep_type <> '') OR (day <= ? AND (CASE WHEN end_day > day THEN end_day ELSE day END) >= ?)" +
+    " ORDER BY day, COALESCE(time, '00:00')"
+  ).bind(to, from).all();
+  const items = [];
+  for (const x of (rs && rs.results) || []) {
+    /* 跟 /api/events 给 app 的形状一样（rep / mod 的解析同一套） */
+    const e = { day: x.day, time: x.time || null, title: x.title, end: x.end_day || null, etime: x.end_time || null, src: x.src || null,
+      rep: x.rep_type ? { t: x.rep_type, i: x.rep_int || 1,
+        d: x.rep_days ? String(x.rep_days).split(",").filter(Boolean).map(Number) : null,
+        until: x.rep_until || null, ex: x.rep_ex ? String(x.rep_ex).split(",").filter(Boolean) : null, mod: modRead(x.rep_mod) } : null };
+    const occs = (!e.rep || !e.rep.t) ? [e] : mcpRepOcc(e, from, to).map((k) => {   // app evExpand
+      const n = mcpDayIdx(k) - mcpDayIdx(e.day);
+      /** @type {any} */ const occ = n === 0 ? { ...e } : { ...e, day: mcpDayAdd(e.day, n), end: (e.end && e.end > e.day) ? mcpDayAdd(e.end, n) : null };   // app evShiftDays
+      const md = e.rep && e.rep.mod && e.rep.mod[k];                                                                                              // app evModApply
+      if (md) { if (md.ti) occ.title = md.ti; if (md.t !== undefined) occ.time = md.t; if (md.et !== undefined) occ.etime = md.et; }
+      return occ;
+    });
+    for (const o of occs) {
+      if (!(o.day <= to && mcpEvEnd(o) >= from)) continue;                             // app evOfDay：这段期间看得到的
+      items.push({ date: o.day, end_date: mcpEvEnd(o) > o.day ? mcpEvEnd(o) : null, time: o.time || null, end_time: o.etime || null,
+        all_day: !o.time, title: String(o.title || ""), recurring: !!(e.rep && e.rep.t),
+        source: e.src === "gcal" ? "google" : (e.src === "ics" ? "ics" : "app") });
+    }
+  }
+  /* app evOfDay 的排序：同一天里跨天的排前面，其余按时间（全天的排最后） */
+  items.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    const ma = !!a.end_date, mb = !!b.end_date;
+    if (ma !== mb) return ma ? -1 : 1;
+    return (a.time || "99:99").localeCompare(b.time || "99:99");
+  });
+  return { from, to, days, timezone: "Asia/Singapore (+08:00)", count: items.length, items };
+}
+
+/* ───────────── MCP 协议（JSON-RPC 2.0 / Streamable HTTP）───────────── */
+const MCP_RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const MCP_MONTH_ARG = { type: "string", pattern: "^\\d{4}-(0[1-9]|1[0-2])$", description: "Month as YYYY-MM (Singapore time). Default: the current month." };
+const MCP_TOOLS = [
+  { name: "get_month_summary", title: "Month spending summary",
+    description: "Monthly totals from the user's expense app, exactly as the app shows them (SGD, Singapore time): total spent (expenses minus refunds), income, balance, transaction count, per-currency subtotals, spending by category (share %, count, change vs last month, budget badge), previous month total, and the app's 'vs last month' comparison. Summary numbers only — no merchants or transaction details.",
+    inputSchema: { type: "object", properties: { month: MCP_MONTH_ARG }, additionalProperties: false }, annotations: { title: "Month spending summary", ...MCP_RO } },
+  { name: "get_budget_status", title: "Budget status",
+    description: "Budget usage per category for a month, same as the app's budget page: limit, spent, remaining, used %, status (ok / warning at 80% / over), plus the overall total. SGD.",
+    inputSchema: { type: "object", properties: { month: MCP_MONTH_ARG }, additionalProperties: false }, annotations: { title: "Budget status", ...MCP_RO } },
+  { name: "get_daily_totals", title: "Daily totals",
+    description: "Spending and income per day for the last N days up to today (Singapore time), same as the app calendar. SGD.",
+    inputSchema: { type: "object", properties: { days: { type: "integer", minimum: 1, maximum: 90, default: 7, description: "How many days back, including today (1-90). Default 7." } }, additionalProperties: false },
+    annotations: { title: "Daily totals", ...MCP_RO } },
+  { name: "get_upcoming_events", title: "Upcoming calendar events",
+    description: "Calendar events for the next N days starting today (Singapore time) — the user's own events plus subscribed calendars (Google, ICS) as shown in the app. Title and time only.",
+    inputSchema: { type: "object", properties: { days: { type: "integer", minimum: 1, maximum: 60, default: 7, description: "How many days ahead, including today (1-60). Default 7." } }, additionalProperties: false },
+    annotations: { title: "Upcoming calendar events", ...MCP_RO } },
+];
+const mcpRpcErr = (id, code, message) => ({ jsonrpc: "2.0", id: id === undefined ? null : id, error: { code, message } });
+const mcpToolErr = (text) => ({ content: [{ type: "text", text }], isError: true });
+
+async function mcpCallTool(db, name, args) {
+  const a = (args && typeof args === "object" && !Array.isArray(args)) ? args : {};
+  const known = { get_month_summary: ["month"], get_budget_status: ["month"], get_daily_totals: ["days"], get_upcoming_events: ["days"] };
+  const extra = Object.keys(a).filter((k) => known[name].indexOf(k) < 0);
+  if (extra.length) return mcpToolErr("Unknown argument(s): " + extra.join(", "));
+  const month = () => (a.month === undefined || a.month === null || a.month === "") ? mcpDay(Date.now()).slice(0, 7) : a.month;
+  const days = (max) => (a.days === undefined || a.days === null) ? 7 : a.days;
+  let data;
+  if (name === "get_month_summary" || name === "get_budget_status") {
+    const m = month();
+    if (!mcpMonthOk(m)) return mcpToolErr("month must look like YYYY-MM, e.g. 2026-12");
+    data = name === "get_month_summary" ? await mcpMonthSummary(db, m) : await mcpBudgetStatus(db, m);
+  } else {
+    const max = name === "get_daily_totals" ? 90 : 60, n = days(max);
+    if (!Number.isInteger(n) || n < 1 || n > max) return mcpToolErr(`days must be a whole number from 1 to ${max}`);
+    data = name === "get_daily_totals" ? await mcpDailyTotals(db, n) : await mcpUpcomingEvents(db, n);
+  }
+  data = JSON.parse(JSON.stringify(data));                                             // 去掉 undefined 栏位
+  return { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
+}
+
+async function mcpDispatch(msg, db) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return mcpRpcErr(null, -32600, "Invalid Request");
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
+  if (typeof msg.method !== "string") return hasId && !("result" in msg || "error" in msg) ? mcpRpcErr(msg.id, -32600, "Invalid Request") : null;   // 客户端回的 response → 不理
+  if (msg.jsonrpc !== "2.0") return hasId ? mcpRpcErr(msg.id, -32600, "Invalid Request") : null;
+  if (!hasId) return null;                                                             // notification（例 notifications/initialized）→ 不回
+  const id = msg.id, p = (msg.params && typeof msg.params === "object") ? msg.params : {};
+  try {
+    if (msg.method === "initialize") {
+      const want = typeof p.protocolVersion === "string" ? p.protocolVersion : "";
+      return { jsonrpc: "2.0", id, result: {
+        protocolVersion: MCP_PROTOCOLS.indexOf(want) >= 0 ? want : MCP_PROTOCOLS[0],
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "hua-zheng-expenses", title: "花费 · 记账汇总（只读）", version: WORKER_VER },
+        instructions: "Read-only summaries of the user's personal expense app (花费). All amounts are SGD; dates use Singapore time (+08:00). Numbers match what the app shows. No transaction-level details are available.",
+      } };
+    }
+    if (msg.method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (msg.method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+    if (msg.method === "tools/call") {
+      const name = p.name;
+      if (!MCP_TOOLS.some((t) => t.name === name)) return mcpRpcErr(id, -32602, "Unknown tool: " + String(name).slice(0, 60));
+      return { jsonrpc: "2.0", id, result: await mcpCallTool(db, name, p.arguments) };
+    }
+    return mcpRpcErr(id, -32601, "Method not found");
+  } catch (e) {
+    console.log("mcp error:", (e && e.message) || e);                                 // 细节只进 Cloudflare 日志，不回给客户端
+    return msg.method === "tools/call" ? { jsonrpc: "2.0", id, result: mcpToolErr("Internal error while reading the data.") } : mcpRpcErr(id, -32603, "Internal error");
+  }
+}
+
+async function mcpHandle(request, env) {
+  const H = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+  const out = (obj, status, extra) => new Response(JSON.stringify(obj), { status: status || 200, headers: { ...H, ...(extra || {}) } });
+  /* ① Origin：Claude 是服务器对服务器，通常不带；带了就必须是 Claude / Anthropic 的网域（规范要求，防 DNS rebinding） */
+  const origin = request.headers.get("Origin");
+  if (origin && !/^https:\/\/([a-z0-9-]+\.)*(claude\.ai|claude\.com|anthropic\.com)$/i.test(origin)) return out({ error: "origin not allowed" }, 403);
+  /* ② 验证：没设 MCP_TOKEN（或短于 32 字元）→ 整个 /mcp 关着；token 不对 → 401。比对用常数时间的 safeEqual */
+  const want = String((env && env.MCP_TOKEN) || "");
+  if (want.length < MCP_MIN_TOKEN) return out({ error: "MCP_TOKEN is not set (or shorter than 32 characters) — /mcp is disabled" }, 503);
+  const bm = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(request.headers.get("Authorization") || "");
+  if (!bm || !safeEqual(bm[1], want)) return out({ error: "unauthorized" }, 401, { "WWW-Authenticate": 'Bearer realm="hua-zheng-mcp"' });
+  /* ③ 只收 POST（不提供 SSE 串流） */
+  if (request.method !== "POST") return out({ error: "method not allowed" }, 405, { Allow: "POST" });
+  /* ④ 读 body（有上限） */
+  if (+(request.headers.get("content-length") || 0) > MCP_MAX_BODY) return out(mcpRpcErr(null, -32600, "Request too large"), 413);
+  let text = "";
+  try { text = await request.text(); } catch (e) { return out(mcpRpcErr(null, -32700, "Parse error"), 400); }
+  if (text.length > MCP_MAX_BODY) return out(mcpRpcErr(null, -32600, "Request too large"), 413);
+  /** @type {any} */ let msg;
+  try { msg = JSON.parse(text); } catch (e) { return out(mcpRpcErr(null, -32700, "Parse error"), 400); }
+  const db = mcpReadOnlyDB(env.DB);
+  const batch = Array.isArray(msg), list = batch ? msg : [msg];
+  if (!list.length) return out(mcpRpcErr(null, -32600, "Invalid Request"), 400);
+  const res = [];
+  for (const one of list) { const r = await mcpDispatch(one, db); if (r) res.push(r); }
+  if (!res.length) return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });   // 全是 notification → 202
+  return out(batch ? res : res[0], 200);
 }
