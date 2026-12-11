@@ -2620,7 +2620,7 @@ body.theme-journal.blook.numamt .tx .amt.exp{color:#BC5637!important}   /* 纸�
         <li>加 <span class="en">Extract Text from Image</span> → 输入选上一步的 <span class="en">Screenshot</span></li>
         <li>加 <span class="en">Get Contents of URL</span>：URL 贴上面那条；点 <span class="en">Show More</span> → <span class="en">Method</span> = <span class="en">POST</span>；<span class="en">Request Body</span> = <span class="en">File</span> → 放上一步 <span class="en">Extract Text</span> 的结果<span style="color:var(--muted)">（token 在网址里了，body 只要这段文字 · 别选 JSON / Form）</span></li>
         <li>加 <span class="en">Get Dictionary Value</span> → <span class="en">Key</span> 填 <code>msg</code></li>
-        <li>加 <span class="en">Show Notification</span> → 内容选上一步的 <span class="en">Dictionary Value</span><span style="color:var(--muted)"> —— 记完弹「✅ 已记 · MYR 25.00 · JB Grocer」</span></li>
+        <li>加 <span class="en">Show Notification</span> → 内容选上一步的 <span class="en">Dictionary Value</span><span style="color:var(--muted)"> —— 记完弹「✅ 记了 1 笔 · MYR 25.00 · JB Grocer」；一屏多条就「✅ 记了 N 笔… · 跳过 M 笔（记过了）」</span></li>
         <li>右上起名「<b>拍一笔</b>」→ <span class="en">Done</span> 存好</li>
       </ol>
     </div>
@@ -2642,7 +2642,7 @@ body.theme-journal.blook.numamt .tx .amt.exp{color:#BC5637!important}   /* 纸�
     <div class="gdhint" style="margin:6px 2px 14px">捷径本身一模一样，只是绑哪个键的差别 —— 你可以两个都试，改来改去 30 秒的事，随时换。</div>
 
     <div class="sc-sec">④ 平时怎么用</div>
-    <div class="sc-card"><b>先开那笔交易的「详情页」→ 再触发那个键</b><br><span style="color:#B87A18">⚠️ 别只截通知弹窗 —— 弹窗字太少，多半读不到；一定要点进<b>详情页</b>（有 Ref / 余额那些）再截。</span><br>TnG / Maybank / Wise 的详情页格式<b>已经内建、认得</b>，不用设。<br><b>记完手机会弹一条通知</b>：成功 →「<b>✅ 已记 · MYR 25.00 · JB Grocer</b>」；重复 →「↩︎ 记过了，跳过」；没读到 →「😕 没读到」。一眼知道成没成。</div>
+    <div class="sc-card"><b>先开那笔交易的「详情页」→ 再触发那个键</b><br><span style="color:#B87A18">⚠️ 别只截通知弹窗 —— 弹窗字太少，多半读不到；一定要点进<b>详情页</b>（有 Ref / 余额那些）再截。</span><br>TnG / Maybank / Wise 的详情页格式<b>已经内建、认得</b>，不用设。<br><b>记完手机会弹一条通知</b>：成功 →「<b>✅ 记了 1 笔 · MYR 25.00 · JB Grocer</b>」；一屏截到好几条 →「<b>✅ 记了 N 笔… · 跳过 M 笔（记过了）</b>」；全是记过的 →「↩︎ 这 N 笔都记过了 · 全跳过」；没读到 →「😕 没读到」。一眼知道记了几笔、跳过几笔。</div>
 
     <div class="sc-sec">⑤ 记完，在哪看？</div>
     <div class="sc-card"><span class="sc-app" style="pointer-events:none">明细</span> <b>多一笔</b><br>截图记的那笔，跟平时一样出现在「<b>明细</b>」里 —— 金额 / 分类 / 商家都有，照样能改能删。</div>
@@ -3124,6 +3124,23 @@ const CPF_ALLOC=[   // [年龄上限, {oa,sa,ma}]：各账户占工资的%（公
   [35,{oa:23,sa:6,ma:8}],[45,{oa:21,sa:7,ma:9}],[50,{oa:19,sa:8,ma:10}],[55,{oa:15,sa:11.5,ma:10.5}],[999,{oa:12,sa:3.5,ma:10.5}]];
 const CPF_STATUS={citizen:{n:'公民 / PR 满3年'},pr:{n:'PR（填拿证年月）'}};   /* PR 的第几年按【拿 PR 年月→供款月】自己算，会自动升级，不用每年来改 */
 function cpfAllocFor(age){const a=(age==null||!isFinite(age))?30:age;for(const[cap,al]of CPF_ALLOC)if(a<=cap)return al;return CPF_ALLOC[CPF_ALLOC.length-1][1];}
+/* ⚠️ v11.06 CPF 官方算法（以前差几分钱的原因）：
+   以前是「工资 × 各账户占工资的 %」各自四舍五入（23%/6%/8%）→ 总额对、但每个账户差几分。
+   CPF Board 官方（cpf.gov.sg 2026 费率表 + 2027 分配表，原文）：
+     ① 总供款 = 工资 × 合计%，四舍五入到【元】（50 分以上进位）
+     ② 雇员份额 = 工资 × 雇员%，【分全部舍去】到元；雇主 = 总供款 − 雇员
+     ③ 同月有工资又有奖金 → 两份合起来再套 ①②
+     ④ 分账户：用「占总供款的比例」先算 MA、再算 SA，【剩下的全给 OA】
+        "The CPF allocation is first computed for the MediSave Account, followed by the Special/Retirement Account.
+         The remainder will be allocated to the Ordinary Account."
+   例：基本 4400（35 岁以下）→ 总 1628 → MA 1628×0.2162=351.97 · SA 1628×0.1621=263.90 · OA 1012.13
+       （以前算成 352.00 / 264.00 / 1012.00）
+   比例 = CPF 官方「Ratio of Contribution」表（55 岁以下 2026、2027 相同）。55 岁以上沿用旧的分配比重（2026 那段官方表没拿到，没改）。 */
+const CPF_RATIO=[[35,{oa:0.6217,sa:0.1621,ma:0.2162}],[45,{oa:0.5677,sa:0.1891,ma:0.2432}],[50,{oa:0.5136,sa:0.2162,ma:0.2702}],[55,{oa:0.4055,sa:0.3108,ma:0.2837}]];
+function cpfRatioFor(age){const a=(age==null||!isFinite(age))?30:age;for(const[cap,r]of CPF_RATIO)if(a<=cap)return r;
+  const al=cpfAllocFor(a),f=(al.oa+al.sa+al.ma)||1;return {oa:al.oa/f,sa:al.sa/f,ma:al.ma/f};}
+/* 一笔总供款 → OA/SA/MA（官方顺序：MA → SA → 剩下给 OA；MA、SA 四舍五入到分） */
+function cpfAllocTotal(total,age){const r=cpfRatioFor(age),tc=Math.round(total*100);const ma=Math.floor(tc*r.ma+1e-6),sa=Math.floor(tc*r.sa+1e-6);return {oa:(tc-ma-sa)/100,sa:sa/100,ma:ma/100};}   // MA、SA 舍去到分，OA 拿剩下（对过 CPF 实际入账：396 → OA 246.20 / SA 64.19 / MA 85.61）
 /* intCredited：已经自动补过利息的【最后一个年份】。每年过完，那年的利息在次年 1 月入；
    app 一开就检查有没有该补的、自动补上（automation）。首次设置认定当前余额已含到去年利息。 */
 function defaultCpf(){return {on:false,hidden:false,open:{oa:0,sa:0,ma:0},status:'citizen',prStart:'',birthYear:0,ceiling:8000,intCredited:0,salaryFrom:'',payShift:true,creditDay:14,entries:[]};}
@@ -3253,24 +3270,43 @@ function cpfRatesFor(monthStr){
   return {oa:rd(al.oa*k),sa:rd(al.sa*k),ma:rd(al.ma*k),total,emp,empr,prYear:py,age};
 }
 function cpfCurMonth(){return (todayKey&&todayKey()||new Date().toISOString()).slice(0,7);}
-/* 到手工资（银行进账，已扣雇员 CPF）→ 倒推基本工资(gross)：net = basic − min(basic,上限)×雇员% */
-function cpfGrossFromNet(net,monthStr){
-  const n=Math.max(cpfNum(net,0),0),e=cpfRatesFor(monthStr||cpfCurMonth()).emp/100,ceil=CPF.ceiling;
-  if(!e)return n;
-  let basic=n/(1-e);                       // 先假设基本 ≤ 上限
-  if(basic>ceil)basic=n+ceil*e;            // 超过上限：雇员只扣到上限那部分
-  return Math.round(basic*100)/100;
+/* 官方算一个月的供款：普通工资 ow（套每月上限）+ 奖金 aw（年度 AW 上限较复杂，先不套，可手动微调）
+   → 总供款四舍五入到元、雇员份额舍去到元、雇主 = 差额；再按官方比例分进 OA/SA/MA。 */
+const CPF_EPS=1e-9;   // 浮点保险：4400×0.2 这种要稳稳落在 880，不能变 879.999…
+function cpfContrib(ow,aw,monthStr){
+  const r=cpfRatesFor(monthStr||cpfCurMonth()),o=Math.max(cpfNum(ow,0),0),a=Math.max(cpfNum(aw,0),0);
+  const tw=Math.min(o,CPF.ceiling)+a;
+  const total=Math.floor(tw*r.total/100+0.5+CPF_EPS);                 // ① 四舍五入到元
+  const emp=Math.min(Math.floor(tw*r.emp/100+CPF_EPS),total);         // ② 雇员：分舍去
+  const al=cpfAllocTotal(total,r.age);                                 // ④ MA → SA → OA 拿剩下
+  return {oa:al.oa,sa:al.sa,ma:al.ma,total,empAmt:emp,emprAmt:total-emp,rate:r};
+}
+/* 到手工资（银行进账，已扣雇员 CPF）→ 倒推基本工资：到手 = 基本 + 奖金 − 雇员份额（雇员份额舍去到元）。
+   因为雇员份额是「舍去到元」，同一个到手可能对应两个相差 1 元的基本（例：到手 3520 → 4399 或 4400 都对），
+   这时取最接近「到手 ÷ (1−雇员%)」的那个（= 4400）。aw = 同月一起进账的奖金（不填 = 0）。 */
+function cpfGrossFromNet(net,monthStr,aw){
+  const n=Math.max(cpfNum(net,0),0),a=Math.max(cpfNum(aw,0),0),e=cpfRatesFor(monthStr||cpfCurMonth()).emp/100,ceil=CPF.ceiling,rd=x=>Math.round(x*100)/100;
+  if(!e)return rd(Math.max(n-a,0));
+  const empOf=ow=>Math.floor((Math.min(ow,ceil)+a)*e+CPF_EPS);
+  const cap=n-a+empOf(ceil);                       // 超过上限：雇员只扣到上限那部分（固定数）
+  if(cap>ceil)return rd(cap);
+  const want=n/(1-e)-a;                             // 不舍去时的连续解
+  let best=null;
+  for(let k=Math.floor(want*e)-2;k<=Math.floor(want*e)+2;k++){
+    const ow=rd(n-a+k);
+    if(ow<0||ow>ceil||empOf(ow)!==k)continue;       // 这个基本算出来的雇员份额要刚好是 k
+    if(best===null||Math.abs(ow-want)<Math.abs(best-want)-CPF_EPS||(Math.abs(Math.abs(ow-want)-Math.abs(best-want))<=CPF_EPS&&ow>best))best=ow;
+  }
+  return best!==null?best:rd(Math.max(want,0));
 }
 function cpfSplit(gross,monthStr){   // 基本工资(gross) → 各账户当月供款（工资超上限只算到上限）
-  const g=Math.max(cpfNum(gross,0),0),w=Math.min(g,CPF.ceiling),r=cpfRatesFor(monthStr||cpfCurMonth());
-  const rd=x=>Math.round(x*100)/100;
-  const oa=rd(w*r.oa/100),sa=rd(w*r.sa/100),ma=rd(w*r.ma/100);
-  return {oa,sa,ma,total:rd(oa+sa+ma),empAmt:rd(w*r.emp/100),emprAmt:rd(w*r.empr/100),gross:g,capped:g>CPF.ceiling,rate:r};
+  const g=Math.max(cpfNum(gross,0),0),c=cpfContrib(g,0,monthStr);
+  return {oa:c.oa,sa:c.sa,ma:c.ma,total:c.total,empAmt:c.empAmt,emprAmt:c.emprAmt,gross:g,capped:g>CPF.ceiling,rate:c.rate};
 }
-/* 奖金(Additional Wage)→ 各账户：跟工资同比例，但不套每月普通工资上限（年度 AW 上限较复杂，先不管，可手动微调）。 */
+/* 奖金(Additional Wage)单独一笔 → 各账户（同样官方算法；不套每月普通工资上限）。 */
 function cpfBonusSplit(bonus,monthStr){
-  const w=Math.max(cpfNum(bonus,0),0),r=cpfRatesFor(monthStr||cpfCurMonth()),rd=x=>Math.round(x*100)/100;
-  return {oa:rd(w*r.oa/100),sa:rd(w*r.sa/100),ma:rd(w*r.ma/100),total:rd(w*r.total/100),empAmt:rd(w*r.emp/100),emprAmt:rd(w*r.empr/100)};
+  const c=cpfContrib(0,bonus,monthStr);
+  return {oa:c.oa,sa:c.sa,ma:c.ma,total:c.total,empAmt:c.empAmt,emprAmt:c.emprAmt};
 }
 /* 从你已经记的账里，拉某个月「工资」分类的进账（银行到手，已扣 CPF）总额 → 直接喂给 CPF，不用重打。 */
 function cpfSalaryIncome(monthStr){
@@ -8817,7 +8853,7 @@ function openCpfMod(mode,id){
       <div class="cpf-splitprev" id="cpfTPrev">选账户 + 填金额</div>`;
     let tw=which;
     const trecalc=()=>{const amt=cpfNum(document.getElementById('cpfTAmt').value,0);let s;
-      if(tw==='split'){const r=cpfRatesFor(document.getElementById('cpfTMonth').value),rd=x=>Math.round(x*100)/100,tot=r.oa+r.sa+r.ma||1;s={oa:rd(amt*r.oa/tot),sa:rd(amt*r.sa/tot),ma:rd(amt*r.ma/tot)};}
+      if(tw==='split'){const r=cpfRatesFor(document.getElementById('cpfTMonth').value);s=cpfAllocTotal(Math.round(amt*100)/100,r.age);}   /* v11.06 跟官方一样：MA → SA → 剩下给 OA，三格加起来刚好 = 存入金额 */
       else{s={oa:0,sa:0,ma:0};s[tw]=Math.round(amt*100)/100;}
       document.getElementById('cpfTPrev').innerHTML=amt>0?`存入 <b>+S$${cpfFmt(amt)}</b> → OA <b>${cpfFmt(s.oa)}</b> · SA <b>${cpfFmt(s.sa)}</b> · MA <b>${cpfFmt(s.ma)}</b>`:'选账户 + 填金额';
       document.getElementById('cpfTAmt').dataset.split=JSON.stringify(s);};
@@ -8857,12 +8893,12 @@ function openCpfMod(mode,id){
       const raw=cpfNum(gross.value,0),bonus=cpfNum(bonusEl.value,0);
       const incEl=document.getElementById('cpfBonusIn');
       const combined=wageNet&&bonus>0&&incEl&&incEl.checked;   // 到手那笔已含奖金 → 先扣掉奖金那部分
-      let salaryNet=raw;
-      if(combined){const emp=cpfRatesFor(monthEl.value).emp/100;salaryNet=Math.max(raw-bonus*(1-emp),0);}   // 奖金到手 = 奖金×(1−雇员%)
-      const basic=wageNet?cpfGrossFromNet(salaryNet,monthEl.value):raw;   // 到手 → 倒推基本（只从工资那部分推）
+      /* v11.06 官方：同月工资+奖金要【合起来】算总供款/雇员份额再四舍五入（以前分开算再相加，会差几分~1 元）。
+         到手那笔已含奖金 → 倒推时把奖金一起算进去（到手 = 基本 + 奖金 − 合起来的雇员份额）。 */
+      const basic=wageNet?cpfGrossFromNet(raw,monthEl.value,combined?bonus:0):raw;   // 到手 → 倒推基本
       gross.dataset.basic=basic;   // 存的是基本工资，不是到手
-      const sp=cpfSplit(basic,monthEl.value),bp=cpfBonusSplit(bonus,monthEl.value);
-      const tot={oa:sp.oa+bp.oa,sa:sp.sa+bp.sa,ma:sp.ma+bp.ma,total:sp.total+bp.total,emp:sp.empAmt+bp.empAmt,empr:sp.emprAmt+bp.emprAmt};
+      const c=cpfContrib(basic,bonus,monthEl.value),sp={rate:c.rate,capped:basic>CPF.ceiling};
+      const tot={oa:c.oa,sa:c.sa,ma:c.ma,total:c.total,emp:c.empAmt,empr:c.emprAmt};
       CPF_ACCTS.forEach(([k])=>{const f=document.getElementById('cpfE_'+k);if(f)f.value=tot[k]?tot[k]:'';});   /* 原样数字，别用 cpfFmt（逗号会被 number 输入框判无效→变空→存成0） */
       const idn=sp.rate.prYear<3&&CPF.status!=='citizen'?`PR 第${sp.rate.prYear}年 · `:'';
       if(raw>0||bonus>0){
