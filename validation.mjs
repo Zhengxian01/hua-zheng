@@ -81,6 +81,7 @@ const WORKER_EXPORTS = [
   /* 周报那组 */ 'weeklyDigest', 'weeklyBody', 'catNameMap', 'catKeyword', 'CAT_DEF_KEYS',
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
+  /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring',
 ];
 const PREAMBLE = `globalThis.addEventListener = globalThis.addEventListener || (() => {});
 globalThis.caches = globalThis.caches || { default: { match: async()=>null, put: async()=>{} } };\n`;
@@ -2360,6 +2361,125 @@ async function suiteIron(W) {
     }
   }
 
+  /* ── §D1r v10.45 定期账单：cron 不开 app 也会记 ──
+     用内存 D1 跑真的 cronRecurring（= scheduled() 里那一步）：到期才记、31 号遇小月记月底、同一天跑两次只有一笔、
+     跨月换新年月、设定坏掉只报一次、D1 出错不标记会重试、只写 expenses。时间一律 SGT（故意挑 UTC/SGT 跨日的时刻）。 */
+  head('§D1r 定期账单 cron（v10.45）');
+  if (typeof W.cronRecurring !== 'function' || typeof W.recurringRows !== 'function' || typeof W.importExpenses !== 'function') bad('worker 没导出 cronRecurring / recurringRows / importExpenses');
+  else {
+    const T = (iso) => Date.parse(iso);   // 带 +08:00 的 SGT 时刻
+    const REC = [
+      { key: 'a', name: 'Singtel', amount: 19.9, currency: 'SGD', cat: 'subs', sub: 'Telco', day: 1 },
+      { key: 'b', name: 'Gym', amount: '50', currency: 'SGD', cat: 'health', sub: null, day: 15 },
+      { key: 'c', name: 'Rent', amount: 800, currency: 'SGD', cat: 'home', day: 31 },
+      { key: 'd', name: 'Lunch plan', amount: 5, currency: 'MYR', cat: 'food', sub: '晚餐', day: 10 },
+    ];
+    /* 内存 D1：expenses 照 INSERT OR IGNORE + hash UNIQUE 如实记；app_settings 是个 Map；记下每一句 SQL 看有没有乱写别的表 */
+    const mkEnv = (recV, opt = {}) => {
+      const ex = [], seen = new Set(), st = new Map(), sqls = []; let failBatch = opt.failBatch || 0;
+      if (recV !== undefined) st.set('recurring', recV);
+      const stmt = (sql, a = []) => ({
+        sql, a,
+        bind: (...b) => stmt(sql, b),
+        first: async () => { sqls.push(sql); const m = sql.match(/FROM app_settings WHERE k='([^']+)'/); return m && st.has(m[1]) ? { v: st.get(m[1]) } : null; },
+        run: async () => { sqls.push(sql); if (/INTO app_settings/i.test(sql)) st.set(a[0], a[1]); return { meta: { changes: 1 } }; },
+        all: async () => ({ results: [] }),
+      });
+      const DB = {
+        prepare: (sql) => stmt(sql),
+        batch: async (list) => {
+          if (failBatch > 0) { failBatch--; throw new Error('D1 暂时连不上'); }
+          return list.map((x) => {
+            sqls.push(x.sql);
+            const [ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset] = x.a;
+            if (seen.has(hash)) return { meta: { changes: 0 } };
+            seen.add(hash); ex.push({ ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset });
+            return { meta: { changes: 1 } };
+          });
+        },
+      };
+      return { env: { DB }, ex, st, sqls };
+    };
+    const quiet = async (fn) => { const lg = console.log, out = []; console.log = (...m) => out.push(m.join(' ')); try { return { r: await fn(), out }; } finally { console.log = lg; } };
+    const J = JSON.stringify(REC);
+
+    // ① 12/14 → 只记 1 号、10 号；15 号、31 号还没到
+    {
+      const E = mkEnv(J); const { r, out } = await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:00:00+08:00')));
+      const hs = E.ex.map((x) => x.hash).sort().join(',');
+      const a = E.ex.find((x) => x.hash === 'rec:a:2026-12'), d = E.ex.find((x) => x.hash === 'rec:d:2026-12');
+      (r.ran && r.added === 2 && hs === 'rec:a:2026-12,rec:d:2026-12') ? ok('到期的才记：12/14 记 1 号 + 10 号；15 号、31 号还没到不记') : bad('到期判断错', `${hs} · ${JSON.stringify(r)}`);
+      (a && a.ts === '2026-12-01T12:00:00+08:00' && a.amount === 19.9 && a.currency === 'SGD' && a.merchant === 'Singtel' && a.source === 'recurring' && a.type === 'expense' && a.category === 'subs' && a.sub === 'Telco' && a.raw === '定期账单' && a.card_last4 === null && a.offset === 0)
+        ? ok('栏位跟 app 一样：ts 12:00 SGT · source recurring · type expense · merchant=名称 · raw 定期账单 · 非餐饮用 x.sub') : bad('写进去的栏位不对', JSON.stringify(a));
+      (d && d.sub === '午餐' && d.currency === 'MYR' && d.ts === '2026-12-10T12:00:00+08:00') ? ok('餐饮的 sub 照 foodSub(ts) 算（12:00 = 午餐，不用设定里的「晚餐」）；币种照设定') : bad('餐饮 sub / 币种不对', JSON.stringify(d));
+      (E.st.get('recurring_day') === '2026-12-14' && out.some((l) => /cron recurring: 2026-12-14 到期 2 笔 → 新增 2/.test(l))) ? ok('标记 recurring_day=SGT 今天，log：「cron recurring: 2026-12-14 到期 2 笔 → 新增 2 …」', out.join(' | ')) : bad('没标记 / log 不对', `${E.st.get('recurring_day')} · ${out.join(' | ')}`);
+      // ② 同一天再跑：被标记挡掉；就算拿掉标记硬跑，也被 hash 挡掉 → 还是 2 笔
+      const r2 = (await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:05:00+08:00')))).r;
+      E.st.delete('recurring_day'); const r3 = (await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:10:00+08:00')))).r;
+      (r2.ran === false && r3.ran && r3.added === 0 && r3.skipped === 2 && E.ex.length === 2) ? ok('同一笔跑两次只有一笔：当天第二格被标记挡；拿掉标记硬跑也被 hash 挡（新增 0 · 已存在 2）') : bad('重复跑变两笔', `${JSON.stringify(r2)} · ${JSON.stringify(r3)} · ${E.ex.length}`);
+      // ③ 隔天到 15 号：只新增 Gym
+      const r4 = (await quiet(() => W.cronRecurring(E.env, T('2026-12-15T00:01:00+08:00')))).r;
+      (r4.added === 1 && E.ex.some((x) => x.hash === 'rec:b:2026-12' && x.ts === '2026-12-15T12:00:00+08:00' && x.amount === 50)) ? ok('隔天第一格 cron（15 号 00:01）补上 15 号那笔，其他不重复') : bad('隔天没补 / 重复', JSON.stringify(r4));
+    }
+    // ④ 31 号遇小月：2 月记在 28 号（平年）/ 29 号（闰年）；27 号还没到
+    {
+      const E1 = mkEnv(J); await quiet(() => W.cronRecurring(E1.env, T('2027-02-27T23:00:00+08:00')));
+      const E2 = mkEnv(J); await quiet(() => W.cronRecurring(E2.env, T('2027-02-28T00:02:00+08:00')));
+      const E3 = mkEnv(J); await quiet(() => W.cronRecurring(E3.env, T('2028-02-29T00:02:00+08:00')));
+      const E4 = mkEnv(J); await quiet(() => W.cronRecurring(E4.env, T('2026-11-30T09:00:00+08:00')));
+      const c = (E) => E.ex.find((x) => x.hash.startsWith('rec:c:'));
+      (!c(E1) && c(E2) && c(E2).ts === '2027-02-28T12:00:00+08:00' && c(E2).hash === 'rec:c:2027-02' && c(E3) && c(E3).ts === '2028-02-29T12:00:00+08:00' && c(E4) && c(E4).ts === '2026-11-30T12:00:00+08:00')
+        ? ok('31 号遇小月记月底：2027-02 → 28 号、2028-02（闰）→ 29 号、11 月 → 30 号；2/27 还没到不记') : bad('小月月底没处理好', JSON.stringify([c(E1), c(E2), c(E3), c(E4)]));
+    }
+    // ⑤ 跨月用新的年月（而且是 SGT：UTC 还在 12/31，SGT 已经 1/1）
+    {
+      const E = mkEnv(J); await quiet(() => W.cronRecurring(E.env, T('2026-12-31T20:00:00+08:00')));
+      const n12 = E.ex.length; await quiet(() => W.cronRecurring(E.env, Date.parse('2026-12-31T16:30:00Z')));   // = SGT 2027-01-01 00:30
+      const jan = E.ex.filter((x) => x.hash.endsWith(':2027-01'));
+      (n12 === 4 && jan.length === 1 && jan[0].hash === 'rec:a:2027-01' && jan[0].ts === '2027-01-01T12:00:00+08:00' && E.st.get('recurring_day') === '2027-01-01')
+        ? ok('跨月换新年月：12 月 4 笔都在；SGT 1/1 00:30（UTC 还是 12/31）就记 rec:a:2027-01，标记 2027-01-01') : bad('跨月 / 时区不对', `${n12} · ${JSON.stringify(jan)} · ${E.st.get('recurring_day')}`);
+    }
+    // ⑥ 设定 JSON 坏掉：记一行 FAILED、照样标记今天 → 下一格不重试（不会一天刷 288 行）
+    {
+      const E = mkEnv('{oops'); const a = await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:00:00+08:00')));
+      const b2 = await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:05:00+08:00')));
+      const E2 = mkEnv('{"x":1}'); const c2 = await quiet(() => W.cronRecurring(E2.env, T('2026-12-14T10:00:00+08:00')));
+      (a.r.badSetting && a.out.length === 1 && /cron recurring FAILED: 定期账单设定读不出来/.test(a.out[0]) && E.st.get('recurring_day') === '2026-12-14' && b2.r.ran === false && b2.out.length === 0 && E.ex.length === 0 && c2.r.badSetting && E2.st.get('recurring_day') === '2026-12-14')
+        ? ok('设定 JSON 读不出来（或不是阵列）：记一行 FAILED、标记今天，同一天下一格不重试、不写账', a.out[0]) : bad('坏设定处理不对', `${JSON.stringify(a)} · ${JSON.stringify(b2)} · ${JSON.stringify(c2.r)}`);
+    }
+    // ⑦ D1 写入出错：不标记 → 下一格 cron 再试就记进去；没设定定期账单 → 0 笔也标记
+    {
+      const E = mkEnv(J, { failBatch: 1 }); let threw = false;
+      try { await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:00:00+08:00'))); } catch (e) { threw = /D1 暂时连不上/.test(e.message); }
+      const markAfterFail = E.st.get('recurring_day');
+      const r2 = (await quiet(() => W.cronRecurring(E.env, T('2026-12-14T10:05:00+08:00')))).r;
+      const E0 = mkEnv(undefined); const r0 = await quiet(() => W.cronRecurring(E0.env, T('2026-12-14T10:00:00+08:00')));
+      (threw && markAfterFail === undefined && r2.added === 2 && E.st.get('recurring_day') === '2026-12-14' && r0.r.due === 0 && E0.st.get('recurring_day') === '2026-12-14' && /到期 0 笔/.test(r0.out[0] || ''))
+        ? ok('D1 出错 → 不标记，下一格（5 分钟后）重试成功记 2 笔；没设定定期账单 → 0 笔也标记') : bad('失败重试不对', `threw=${threw} mark=${markAfterFail} · ${JSON.stringify(r2)} · ${JSON.stringify(r0)}`);
+    }
+    // ⑧ 只写 expenses：cron 碰到的 SQL 只有 app_settings 读写 + INSERT OR IGNORE INTO expenses
+    {
+      const E = mkEnv(J); await quiet(() => W.cronRecurring(E.env, T('2026-12-31T20:00:00+08:00')));
+      const other = E.sqls.filter((q) => !/app_settings/.test(q) && !/INSERT OR IGNORE INTO expenses/.test(q));
+      const wroteSettings = [...E.st.keys()].filter((k) => k !== 'recurring' && k !== 'recurring_day');
+      (!other.length && !wroteSettings.length) ? ok('cron 只写 expenses + recurring_day 标记：没碰商家记忆、分类、事项、收件箱') : bad('cron 写了不该写的', `${other.join(' / ')} · ${wroteSettings}`);
+    }
+    // ⑨ importExpenses = 原本 /api/import 那段（备份还原照旧）：没 hash 用 imp: 指纹、退款旗标、坏资料计数、默认值
+    {
+      const E = mkEnv(undefined);
+      const r = await W.importExpenses(E.env, [
+        { ts: '2026-01-02T10:00:00+08:00', amount: '12.5', merchant: 'A', source: 'ocbc', hash: 'h1', category: 'food', sub: '午餐' },
+        { ts: '2026-01-03T10:00:00+08:00', amount: 3, type: 'income', offset: 1, merchant: 'Refund' },
+        { ts: '2026-01-04T10:00:00+08:00', amount: 'x' }, { amount: 5 },
+        { ts: '2026-01-02T10:00:00+08:00', amount: 99, hash: 'h1' },
+      ]);
+      const x1 = E.ex[0], x2 = E.ex[1];
+      (r.added === 2 && r.skipped === 1 && r.bad === 2 && x1.amount === 12.5 && x1.currency === 'SGD' && x1.type === 'expense' && x1.offset === 0 && x1.raw === '' &&
+        x2.hash === 'imp:2026-01-03T10:00:00+08:00:3:SGD:Refund' && x2.type === 'income' && x2.offset === 1 && x2.source === 'manual' && x2.category === null)
+        ? ok('importExpenses 跟原本 /api/import 写法一样：默认 SGD/manual、没 hash 用 imp: 指纹、退款旗标、坏资料 2 · 重复 hash 1') : bad('importExpenses 行为变了', `${JSON.stringify(r)} · ${JSON.stringify(E.ex)}`);
+    }
+  }
+
   return { name: '§D 铁律&健壮', pass, fail, warn: 0, skipped: false };
 }
 
@@ -3259,6 +3379,37 @@ async function suiteEdit() {
       await pg.locator('.thsw, .themesw, [data-th]').first().tap().catch(() => {}); await pg.waitForTimeout(500);
       (settings.length > 0) ? ok('设置换主题 → /api/settings 有存', `${settings.length} 次`) : bad('换主题没触发 /api/settings 保存');
     } else ok('设置页主题按钮选择器没命中（跳过这条，非硬伤）');
+
+    // 4b) v10.45 定期账单：app 的 runRecurring 跟 worker cron 的 recurringRows 必须记出一模一样的那笔
+    //     同一份设定、同一个时刻，在浏览器跑真的 runRecurring（拦下送去 /api/import 的资料），跟 worker 逐栏比。
+    const WR = W || await loadWorker(WORKER);   // --only=edit 时 W 没载入 → 自己载
+    if (WR && typeof WR.recurringRows === 'function') {
+      const REC2 = [
+        { key: 'a', name: 'Singtel', amount: 19.9, currency: 'SGD', cat: 'subs', sub: 'Telco', day: 1 },
+        { key: 'b', name: 'Gym', amount: '50', currency: 'SGD', cat: 'health', sub: null, day: 15 },
+        { key: 'c', name: 'Rent', amount: 800, currency: 'SGD', cat: 'home', day: 31 },
+        { key: 'd', name: 'Lunch plan', amount: 5, currency: 'MYR', cat: 'food', sub: '晚餐', day: 10 },
+        { key: 'e', name: 'No sub', amount: 1, currency: 'SGD', cat: 'other', day: '3' },
+      ];
+      const MOMENTS = ['2026-12-14T10:00:00+08:00', '2027-02-28T00:02:00+08:00', '2028-02-29T09:00:00+08:00', '2026-12-31T16:30:00Z', '2026-11-30T23:59:00+08:00', '2027-01-01T00:00:00+08:00'];
+      const appRows = await pg.evaluate(async ({ rec, moments }) => {
+        const keepRec = REC, keepImp = apiImport, realNow = Date.now, out = [];
+        try {
+          REC = rec;
+          for (const m of moments) {
+            let got = null; apiImport = async (b) => { got = b.expenses; return { added: 0 }; };
+            const t = Date.parse(m); Date.now = () => t;
+            await runRecurring(); out.push(got || []);
+          }
+        } finally { REC = keepRec; apiImport = keepImp; Date.now = realNow; }
+        return out;
+      }, { rec: REC2, moments: MOMENTS });
+      const norm = (rows) => JSON.stringify(rows.map((r) => Object.keys(r).sort().map((k) => [k, r[k]])));
+      const diffs = MOMENTS.filter((m, i) => norm(appRows[i]) !== norm(WR.recurringRows(REC2, Date.parse(m))));
+      const total = appRows.reduce((n, r) => n + r.length, 0);
+      (!diffs.length && total > 0) ? ok(`定期账单 app ↔ cron 一模一样：6 个时刻（含 2 月底、闰年、UTC/SGT 跨日）共 ${total} 笔逐栏相同`)
+        : bad('定期账单 app 跟 cron 记出来的不一样', diffs.map((m) => `${m}\n       app=${norm(appRows[MOMENTS.indexOf(m)])}\n       cron=${norm(WR.recurringRows(REC2, Date.parse(m)))}`).join('\n     '));
+    } else bad('§G 拿不到 worker 的 recurringRows（worker 没载入）');
 
     // 5) v11.60 守卫：花费口径统一 = 支出 − 退款抵扣。首页大数字 / 笔数 / 本月速览 / 明细汇总 / 按商家 / 按付款方式 / 分类 /
     //    每天加总 / 月历 / 日页 / 报表 / 半年趋势 全部同一个数。假资料（不放真实交易）：同名商家退款、没同名商家的退款（扣成负数）、

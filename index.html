@@ -9664,7 +9664,9 @@ document.getElementById('rmDel').onclick=async()=>{
   rmClose();recRender();toast('已删除');
 };
 /* 每次打开 app 跑一次：把本月「已经到日子」的定期账单补进去。
-   hash = rec:<key>:<年-月> → 靠 D1 的 UNIQUE 去重，重复跑一百次也只会进去一笔。 */
+   hash = rec:<key>:<年-月> → 靠 D1 的 UNIQUE 去重，重复跑一百次也只会进去一笔。
+   v11.61 worker（v10.45）的 cron 每天也会跑同一套规则（worker.js 的 recurringRows），不开 app 也会记；
+   两边共用 hash，所以都跑也只有一笔。改这里的规则 → worker 的 recurringRows 要一起改（validation 会逐栏比对）。 */
 async function runRecurring(){
   if(!LIVE||!REC.length)return;
   /* v9.60 两件事：
