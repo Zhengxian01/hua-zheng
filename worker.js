@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.43";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.45";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -1175,6 +1175,12 @@ export default {
         }
       } catch (e) { console.log("cron push FAILED:", e.message); }
 
+      /* ①b v10.45 定期账单：这个月已经到日子的，不用开 app 也自动记进 D1。
+         一天只真的跑一次（recurring_day 标记）；放在备份前面 → 每月 1 号的备份会包含 1 号的账单。
+         跟 app 的 runRecurring 共用 hash（rec:<key>:<年月>），两边都跑也只有一笔。 */
+      try { await cronRecurring(env, Date.now()); }
+      catch (e) { console.log("cron recurring FAILED:", e.message); }
+
       /* ② 备份：一个月一次。
          判断法：「这个月做过了没」——做过就跳过，没做过就做。
          ⚠️ 不用「1 号 00 点那一小时」当条件：那样万一 Cloudflare 那一小时漏跑，
@@ -2315,32 +2321,9 @@ export default {
       if (path === "/api/import" && request.method === "POST") {
         const rows = Array.isArray(body.expenses) ? body.expenses : [];
         if (rows.length > 20000) return json({ error: "too many rows" }, 413);
-        let added = 0, skipped = 0, bad = 0;
-
-        const stmt = env.DB.prepare(
-          `INSERT OR IGNORE INTO expenses
-           (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-        const batch = [];
-        for (const r of rows) {
-          const amt = Number(r.amount);
-          if (!r.ts || !Number.isFinite(amt)) { bad++; continue; }
-          const kind = r.type === "income" ? "income" : "expense";
-          // 备份里应该带 hash；万一没有（老档），用内容拼一个稳定的指纹，
-          // 这样同一个档反复导入也只会进去一次。
-          const hash = r.hash || `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}`;
-          batch.push(stmt.bind(
-            r.ts, amt, r.currency || "SGD", r.merchant || null, r.card_last4 || null,
-            r.source || "manual", r.raw || "", hash, kind, r.category || null, r.sub || null,
-            (kind === "income" && r.offset) ? 1 : 0
-          ));
-        }
-        // D1 一次 batch 别塞太多，切成 50 一组
-        for (let i = 0; i < batch.length; i += 50) {
-          const res = await env.DB.batch(batch.slice(i, i + 50));
-          res.forEach((x) => { if (x.meta && x.meta.changes) added++; else skipped++; });
-        }
+        /* v10.45 写 expenses 那段抽成 importExpenses()，cron 的定期账单也走它 → 两边记进去的那笔一模一样。
+           ⚠️ 只抽 expenses；下面的商家记忆 / 分类 / 事项 / 收件箱留在这里，cron 绝对不碰。 */
+        const { added, skipped, bad } = await importExpenses(env, rows);
 
         // 商家记忆
         const rules = body.rules && typeof body.rules === "object" ? body.rules : {};
@@ -2607,6 +2590,85 @@ export default {
 };
 
 /* ================= 工具 ================= */
+
+/* v10.45 写入 expenses 的唯一一份（/api/import 和 cron 定期账单共用）。
+   逐字从 /api/import 搬出来，SQL / 栏位 / 预设值一个都没改：hash UNIQUE + INSERT OR IGNORE → 同一笔再写也只有一笔。
+   ⚠️ 只写 expenses —— 商家记忆、分类、事项、收件箱都不在这里。 */
+async function importExpenses(env, rows) {
+  let added = 0, skipped = 0, bad = 0;
+
+  const stmt = env.DB.prepare(
+    `INSERT OR IGNORE INTO expenses
+     (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const batch = [];
+  for (const r of rows) {
+    const amt = Number(r.amount);
+    if (!r.ts || !Number.isFinite(amt)) { bad++; continue; }
+    const kind = r.type === "income" ? "income" : "expense";
+    // 备份里应该带 hash；万一没有（老档），用内容拼一个稳定的指纹，
+    // 这样同一个档反复导入也只会进去一次。
+    const hash = r.hash || `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}`;
+    batch.push(stmt.bind(
+      r.ts, amt, r.currency || "SGD", r.merchant || null, r.card_last4 || null,
+      r.source || "manual", r.raw || "", hash, kind, r.category || null, r.sub || null,
+      (kind === "income" && r.offset) ? 1 : 0
+    ));
+  }
+  // D1 一次 batch 别塞太多，切成 50 一组
+  for (let i = 0; i < batch.length; i += 50) {
+    const res = await env.DB.batch(batch.slice(i, i + 50));
+    res.forEach((x) => { if (x.meta && x.meta.changes) added++; else skipped++; });
+  }
+  return { added, skipped, bad };
+}
+
+/* v10.45 定期账单：这个月「已经到日子」的那几笔。逐行照抄 index.html 的 runRecurring()（v9.60），改一边就要改另一边：
+   ① 一律 SGT；② 账单日 = min(设定的几号, 这个月天数) —— 31 号遇到小月记在月底；③ 今天 ≥ 账单日才记；
+   ④ ts = 当天 12:00 SGT；餐饮 sub 按 foodSub(ts) 算（12:00 = 午餐），其他用 x.sub；⑤ hash = rec:<key>:<YYYY-MM>。
+   validation.mjs 会拿同一份设定在浏览器跑真的 runRecurring，逐栏比对这里的结果。 */
+function recurringRows(rec, nowMs) {
+  const now = new Date(nowMs + 8 * 3600 * 1000);
+  const Y = now.getUTCFullYear(), M = now.getUTCMonth(), D = now.getUTCDate();
+  const ym = Y + "-" + String(M + 1).padStart(2, "0");
+  const dim = new Date(Date.UTC(Y, M + 1, 0)).getUTCDate();          // 这个月有几天
+  return rec.map((x) => ({ x, day: Math.min(x.day, dim) })).filter((o) => o.day <= D).map(({ x, day }) => {
+    const ts = `${ym}-${String(day).padStart(2, "0")}T12:00:00+08:00`;
+    return {
+      ts, amount: x.amount, currency: x.currency, merchant: x.name,
+      source: "recurring", type: "expense", category: x.cat,
+      sub: (x.cat === FOOD_KEY) ? foodSub(ts) : (x.sub || null),
+      raw: "定期账单", hash: `rec:${x.key}:${ym}`,
+    };
+  });
+}
+
+/* v10.45 cron 的定期账单一步：一天只真的跑一次（守卫标记 recurring_day = SGT 日期，照每月备份那套）。
+   · 写入成功才标记；D1 出错 → 不标记，下一格 cron（5 分钟后）再试。
+   · 设定 JSON 坏掉 → 记一行 FAILED 并照样标记今天（坏资料重试也没用，免得一天刷 288 行错）。
+   · 只写 expenses（走 importExpenses），商家记忆 / 分类 / 事项一律不碰。
+   回传 {ran, ...} 方便测试；log 跟其他 cron 步骤同一个格式。 */
+async function cronRecurring(env, nowMs) {
+  const dayId = new Date(nowMs + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const done = await env.DB.prepare("SELECT v FROM app_settings WHERE k='recurring_day'").first();
+  if (done && done.v === dayId) return { ran: false, dayId };
+  const row = await env.DB.prepare("SELECT v FROM app_settings WHERE k='recurring'").first();
+  let rec = [];
+  if (row && row.v) {
+    try { rec = JSON.parse(row.v); if (!Array.isArray(rec)) throw new Error("不是阵列"); }
+    catch (e) {
+      console.log("cron recurring FAILED: 定期账单设定读不出来（" + e.message + "），今天不再重试");
+      await putSetting(env, "recurring_day", dayId);
+      return { ran: true, dayId, badSetting: true };
+    }
+  }
+  const rows = recurringRows(rec, nowMs);
+  const r = rows.length ? await importExpenses(env, rows) : { added: 0, skipped: 0, bad: 0 };
+  console.log(`cron recurring: ${dayId} 到期 ${rows.length} 笔 → 新增 ${r.added} · 已存在 ${r.skipped} · 坏资料 ${r.bad}`);
+  await putSetting(env, "recurring_day", dayId);   // 写入成功才标记；上面任何一步 throw 都不会走到这里
+  return { ran: true, dayId, due: rows.length, ...r };
+}
 
 async function putSetting(env, k, v) {
   await env.DB.prepare(
