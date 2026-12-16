@@ -82,6 +82,7 @@ const WORKER_EXPORTS = [
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
   /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring',
+  /* v10.46 Google 日历 cron */ 'gcSync', 'cronGcal', 'GC_CRON_GAP',
 ];
 const PREAMBLE = `globalThis.addEventListener = globalThis.addEventListener || (() => {});
 globalThis.caches = globalThis.caches || { default: { match: async()=>null, put: async()=>{} } };\n`;
@@ -2478,6 +2479,171 @@ async function suiteIron(W) {
         x2.hash === 'imp:2026-01-03T10:00:00+08:00:3:SGD:Refund' && x2.type === 'income' && x2.offset === 1 && x2.source === 'manual' && x2.category === null)
         ? ok('importExpenses 跟原本 /api/import 写法一样：默认 SGD/manual、没 hash 用 imp: 指纹、退款旗标、坏资料 2 · 重复 hash 1') : bad('importExpenses 行为变了', `${JSON.stringify(r)} · ${JSON.stringify(E.ex)}`);
     }
+  }
+
+  /* ── §D1s v10.46 Google 日历：cron 在后台定时拉 ──
+     用内存 D1（events 照 SQLite 的规矩：(cal_id, ext_id) UNIQUE，普通 INSERT 撞了会抛错、OR IGNORE 会跳过）
+     + 假的 Google（token / events 两支）跑真的 cronGcal / gcSync / scheduled()。
+     重现 12/15 那次：Google 加了一笔、app 没开 → cron 最慢 35 分钟内要拉进来。 */
+  head('§D1s Google 日历 cron（v10.46）');
+  if (typeof W.cronGcal !== 'function' || typeof W.gcSync !== 'function') bad('worker 没导出 cronGcal / gcSync');
+  else {
+    const GAP = W.GC_CRON_GAP, MIN = 60000;
+    const CAL = 'me@gmail.com';
+    const gEv = (id, title, s, e, allDay) => allDay
+      ? { id, status: 'confirmed', summary: title, start: { date: s }, end: { date: e } }
+      : { id, status: 'confirmed', summary: title, start: { dateTime: s }, end: { dateTime: e } };
+    const mkG = (opt = {}) => {
+      const st = new Map(), ev = [], sqls = [], calls = { token: 0, events: 0 }; let nid = 100;
+      if (opt.connected !== false) st.set('gdrive', JSON.stringify({ refresh_token: 'r', last_backup: '2026-12-01T00:00:00Z' }));
+      st.set('gcal', JSON.stringify({ cals: opt.noCals ? {} : { [CAL]: true }, seen: [CAL] }));
+      ev.push({ id: 1, day: '2026-12-15', time: '09:00', title: '我自己建的', src: null, cal_id: null, ext_id: null, ext_h: null, kind: 'reminder', notify_min: 15 });
+      const G = { items: opt.items || [], tokenFail: !!opt.tokenFail };
+      const ok200 = (j) => ({ ok: true, status: 200, json: async () => j, text: async () => JSON.stringify(j) });
+      const fetchMock = async (u) => {
+        u = String(u);
+        if (u.startsWith('https://oauth2.googleapis.com/token')) { calls.token++; return ok200(G.tokenFail ? { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } : { access_token: 'at' }); }
+        if (u.includes('/calendar/v3/calendars/')) { calls.events++; await Promise.resolve(); return ok200({ items: G.items.map((x) => ({ ...x })) }); }
+        throw new Error('没预期的 fetch: ' + u);
+      };
+      const stmt = (sql, a = []) => ({
+        sql, a, bind: (...b) => stmt(sql, b),
+        first: async () => { sqls.push(sql); const m = sql.match(/FROM app_settings WHERE k='([^']+)'/); return m && st.has(m[1]) ? { v: st.get(m[1]) } : null; },
+        all: async () => {
+          sqls.push(sql); await Promise.resolve();
+          if (/SELECT id, ext_id, ext_h FROM events WHERE src='gcal' AND cal_id=\?/.test(sql)) return { results: ev.filter((x) => x.src === 'gcal' && x.cal_id === a[0]).map((x) => ({ id: x.id, ext_id: x.ext_id, ext_h: x.ext_h })) };
+          if (/SELECT DISTINCT cal_id FROM events WHERE src='gcal'/.test(sql)) return { results: [...new Set(ev.filter((x) => x.src === 'gcal').map((x) => x.cal_id))].map((c) => ({ cal_id: c })) };
+          return { results: [] };
+        },
+        run: async () => {
+          sqls.push(sql); await Promise.resolve();
+          if (/INTO app_settings/.test(sql)) { st.set(a[0], a[1]); return { meta: { changes: 1 } }; }
+          if (/INSERT (OR IGNORE )?INTO events/.test(sql)) {
+            const [day, time, title, note, end_day, end_time, ext_id, cal_id, url, loc, ext_h] = a;
+            if (ev.some((x) => x.ext_id != null && x.cal_id === cal_id && x.ext_id === ext_id)) {
+              if (/OR IGNORE/.test(sql)) return { meta: { changes: 0 } };
+              throw new Error('D1_ERROR: UNIQUE constraint failed: events.cal_id, events.ext_id');
+            }
+            ev.push({ id: nid++, day, time, title, note, end_day, end_time, kind: 'event', notify_min: null, src: 'gcal', ext_id, cal_id, url, loc, ext_h });
+            return { meta: { changes: 1 } };
+          }
+          if (/^UPDATE events SET day=\?.*WHERE id=\? AND src='gcal'/s.test(sql)) {
+            const x = ev.find((y) => y.id === a[9] && y.src === 'gcal'); if (!x) return { meta: { changes: 0 } };
+            Object.assign(x, { day: a[0], time: a[1], end_day: a[2], end_time: a[3], title: a[4], note: a[5], loc: a[6], url: a[7], ext_h: a[8] });
+            return { meta: { changes: 1 } };
+          }
+          const del = (f) => { const n0 = ev.length; for (let i = ev.length - 1; i >= 0; i--) if (f(ev[i])) ev.splice(i, 1); return { meta: { changes: n0 - ev.length } }; };
+          if (/DELETE FROM events WHERE id=\? AND src='gcal'/.test(sql)) return del((x) => x.id === a[0] && x.src === 'gcal');
+          if (/DELETE FROM events WHERE src='gcal' AND \(day < \? OR day > \?\)/.test(sql)) return del((x) => x.src === 'gcal' && (x.day < a[0] || x.day > a[1]));
+          if (/DELETE FROM events WHERE src='gcal' AND cal_id=\?/.test(sql)) return del((x) => x.src === 'gcal' && x.cal_id === a[0]);
+          return { meta: { changes: 0 } };
+        },
+      });
+      return { env: { DB: { prepare: (s) => stmt(s), exec: async () => ({}), batch: async (l) => Promise.all(l.map((x) => x.run())) }, GD_CLIENT_ID: 'id', GD_CLIENT_SECRET: 'sec' }, st, ev, sqls, calls, G, fetchMock };
+    };
+    const gcalRows = (E) => E.ev.filter((x) => x.src === 'gcal');
+    const evWrites = (E, from) => E.sqls.slice(from).filter((q) => /^\s*(INSERT|UPDATE|DELETE)[^]*\bevents\b/.test(q) && !/day < \? OR day > \?/.test(q)).length;
+    const realFetch = globalThis.fetch;
+    const run = async (E, fn) => {
+      const lg = console.log, out = []; console.log = (...m) => out.push(m.join(' ')); globalThis.fetch = E.fetchMock;
+      try { return { r: await fn(), out }; } catch (e) { return { err: e, out }; } finally { console.log = lg; globalThis.fetch = realFetch; }
+    };
+    const M1 = gEv('m1', '周会', '2026-12-17T10:00:00+08:00', '2026-12-17T11:00:00+08:00');
+    const M2 = gEv('m2', '新加坡假期', '2026-12-25', '2026-12-26', true);
+    const M3 = gEv('m3', '12/15 下午加的会', '2026-12-18T15:00:00+08:00', '2026-12-18T16:00:00+08:00');
+
+    // ① 没连 Google / 没勾日历 → 完全不动：一次 Google 请求都不打、一笔都不写
+    {
+      const A = mkG({ connected: false, items: [M1] }); const a = await run(A, () => W.cronGcal(A.env, Date.now()));
+      const B = mkG({ noCals: true, items: [M1] }); const b = await run(B, () => W.cronGcal(B.env, Date.now()));
+      (a.r && a.r.ran === false && b.r && b.r.ran === false && A.calls.token + A.calls.events + B.calls.token + B.calls.events === 0 && !A.st.has('gcal_cron_at') && !B.st.has('gcal_cron_at') && gcalRows(A).length + gcalRows(B).length === 0)
+        ? ok('没连 Google / 没勾任何日历 → cron 完全不动（0 次 Google 请求、0 笔写入）') : bad('没连也在跑', `${JSON.stringify(a.r)} · ${JSON.stringify(b.r)} · ${JSON.stringify(A.calls)} ${JSON.stringify(B.calls)}`);
+    }
+    // ② 重现 12/15：app 一直没开。第一格拉进来；Google 加了一笔 → 5 分钟后跳过、30 分钟后那格拉进来；一笔都不重复
+    {
+      const E = mkG({ items: [M1, M2] }); const t0 = Date.now();
+      const a = await run(E, () => W.cronGcal(E.env, t0));
+      const rows1 = gcalRows(E);
+      const m1 = rows1.find((x) => x.ext_id === 'm1'), m2 = rows1.find((x) => x.ext_id === 'm2');
+      (a.r && a.r.ran && a.r.added === 2 && rows1.length === 2 && m1 && m1.day === '2026-12-17' && m1.time === '10:00' && m1.end_time === '11:00' && m1.kind === 'event' && m2 && m2.day === '2026-12-25' && m2.end_day == null && m2.time == null && E.st.get('gcal_cron_at') === String(t0) && JSON.parse(E.st.get('gcal')).last_sync)
+        ? ok('app 没开，cron 第一格就把 Google 的 2 笔拉进 events（时间 SGT、全天事项不多一天），记 gcal_cron_at + last_sync') : bad('第一次拉不对', `${JSON.stringify(a.r || String(a.err))} · ${JSON.stringify(rows1)}`);
+      (a.out.some((l) => /^cron gcal: 1 本日历 → 新增 2 · 更新 0 · 删除 0 · 没变 0/.test(l))) ? ok('log：「cron gcal: 1 本日历 → 新增 2 · 更新 0 · 删除 0 · 没变 0（…ms）」', a.out.join(' | ')) : bad('log 不对', a.out.join(' | '));
+      E.G.items = [M1, M2, M3];                                       // 你在 Google 加了一笔
+      const c0 = E.calls.events;
+      const b = await run(E, () => W.cronGcal(E.env, t0 + 5 * MIN));
+      const skipped5 = b.r && b.r.ran === false && b.r.why === 'recent' && E.calls.events === c0 && !gcalRows(E).some((x) => x.ext_id === 'm3');
+      const w0 = E.sqls.length;
+      const c = await run(E, () => W.cronGcal(E.env, t0 + GAP));
+      const rows3 = gcalRows(E);
+      (GAP === 30 * MIN && skipped5 && c.r && c.r.ran && c.r.added === 1 && c.r.same === 2 && rows3.length === 3 && rows3.filter((x) => x.ext_id === 'm3').length === 1 && evWrites(E, w0) === 1)
+        ? ok('Google 新加一笔：5 分钟那格跳过（30 分钟间隔）、30 分钟那格拉进来 → 新增 1 · 没变 2，只写 1 笔') : bad('新加的那笔没在 30 分钟内进来', `skip5=${skipped5} · ${JSON.stringify(c.r || String(c.err))} · writes=${evWrites(E, w0)}`);
+      // 再跑一次，Google 没变 → 0 笔写入、行数不变（去重 + ext_h 没变不写）
+      const w1 = E.sqls.length;
+      const d = await run(E, () => W.cronGcal(E.env, t0 + 2 * GAP));
+      (d.r && d.r.ran && d.r.added === 0 && d.r.updated === 0 && d.r.removed === 0 && d.r.same === 3 && gcalRows(E).length === 3 && evWrites(E, w1) === 0)
+        ? ok('Google 没变 → 拉了但 events 0 笔写入、还是 3 行（不重复写）') : bad('没变还在写 / 重复', `${JSON.stringify(d.r || String(d.err))} · writes=${evWrites(E, w1)} · rows=${gcalRows(E).length}`);
+      // Google 改了标题 → 更新那一行，不新增
+      E.G.items = [{ ...M1, summary: '周会（改时间）', start: { dateTime: '2026-12-17T14:00:00+08:00' }, end: { dateTime: '2026-12-17T15:00:00+08:00' } }, M2, M3];
+      const e = await run(E, () => W.cronGcal(E.env, t0 + 3 * GAP));
+      const m1b = gcalRows(E).find((x) => x.ext_id === 'm1');
+      (e.r && e.r.updated === 1 && e.r.added === 0 && gcalRows(E).length === 3 && m1b.title === '周会（改时间）' && m1b.time === '14:00' && m1b.id === m1.id)
+        ? ok('Google 改了时间/标题 → 同一行 UPDATE（id 不变 → 你设的提醒还挂在上面），不新增') : bad('改动处理不对', `${JSON.stringify(e.r || String(e.err))} · ${JSON.stringify(m1b)}`);
+      // Google 删了 → 只删那一笔 gcal；你自己建的那笔不动
+      E.G.items = [M2, M3];
+      const f = await run(E, () => W.cronGcal(E.env, t0 + 4 * GAP));
+      const mine = E.ev.find((x) => x.id === 1);
+      (f.r && f.r.removed === 1 && gcalRows(E).length === 2 && mine && mine.title === '我自己建的' && mine.kind === 'reminder' && mine.notify_min === 15)
+        ? ok('Google 删了 → 只删那笔 gcal 快取；你自己建的事项一个字没动') : bad('删除处理不对 / 动到自己建的', `${JSON.stringify(f.r || String(f.err))} · ${JSON.stringify(mine)}`);
+    }
+    // ③ app 刚同步过 → cron 不重复做（看 gcal.last_sync，不管是谁做的）
+    {
+      const E = mkG({ items: [M1] });
+      await run(E, () => W.gcSync(E.env));                              // = app 打 /api/gcal/sync
+      const c0 = E.calls.events + E.calls.token;
+      const a = await run(E, () => W.cronGcal(E.env, Date.now() + 10 * MIN));
+      const b = await run(E, () => W.cronGcal(E.env, Date.now() + GAP + MIN));
+      (a.r && a.r.ran === false && a.r.why === 'recent' && E.calls.events + E.calls.token === c0 + 2 && b.r && b.r.ran && gcalRows(E).length === 1)
+        ? ok('app 10 分钟前刚同步过 → cron 跳过（0 次 Google 请求）；超过 30 分钟才轮到 cron') : bad('app 刚同步完 cron 又重拉', `${JSON.stringify(a.r)} · ${JSON.stringify(b.r)} · calls=${JSON.stringify(E.calls)}`);
+    }
+    // ④ app 跟 cron 同一刻都在同步 → 同一笔只有一行，而且两边都不报「同步失败」
+    {
+      const E = mkG({ items: [M1, M3] });
+      const both = await run(E, () => Promise.allSettled([W.gcSync(E.env), W.gcSync(E.env)]));
+      const [x, y] = both.r || [];
+      const ins = E.sqls.filter((q) => /INTO events/.test(q)).length;
+      (x && y && x.status === 'fulfilled' && y.status === 'fulfilled' && ins === 4 && gcalRows(E).length === 2 && x.value.added + y.value.added === 2 && !JSON.parse(E.st.get('gcal')).last_error)
+        ? ok('两边同时同步、都以为是新的（各 INSERT 2 次）→ UNIQUE + OR IGNORE：events 只有 2 行、两边都成功、不记「同步失败」') : bad('同时同步出重复 / 报错', `${x && (x.reason || '').toString()} · ${y && (y.reason || '').toString()} · ins=${ins} · rows=${gcalRows(E).length}`);
+    }
+    // ⑤ refresh_token 过期：照旧记 gdrive.last_error + gcal.last_error（设置页红字），events 不动；5 分钟后不重试、30 分钟后才再试
+    {
+      const E = mkG({ items: [M1], tokenFail: true }); const t0 = Date.now();
+      const a = await run(E, () => W.cronGcal(E.env, t0));
+      const gd = JSON.parse(E.st.get('gdrive')), gc = JSON.parse(E.st.get('gcal'));
+      const firstOk = a.err && /刷新 token 失败/.test(a.err.message) && gd.last_error === 'invalid_grant' && gd.refresh_token === 'r' && gc.last_error && !gc.last_sync && E.calls.token === 1 && E.calls.events === 0 && gcalRows(E).length === 0 && E.st.get('gcal_cron_at') === String(t0);
+      const b = await run(E, () => W.cronGcal(E.env, t0 + 5 * MIN));
+      const c = await run(E, () => W.cronGcal(E.env, t0 + 25 * MIN));
+      const noStorm = b.r && b.r.ran === false && c.r && c.r.ran === false && E.calls.token === 1;
+      E.G.tokenFail = false;                                             // 你回设置页「重新连接 Google」
+      const d = await run(E, () => W.cronGcal(E.env, t0 + GAP));
+      (firstOk && noStorm && d.r && d.r.ran && d.r.added === 1 && !JSON.parse(E.st.get('gcal')).last_error)
+        ? ok('refresh_token 过期：照旧记 last_error（设置页红字）、不删资料；5/25 分钟不重试（不狂打 Google）；重新连接后下一次 cron 自己恢复') : bad('token 过期处理不对', `first=${firstOk} storm=${!noStorm} · ${a.err && a.err.message} · ${JSON.stringify(gd)} · ${JSON.stringify(d.r || String(d.err))}`);
+    }
+    // ⑥ 真的 scheduled()：Google 那步出错也挡不住前面的推送标记 / 定期账单；cron 本身不 throw；日历那步排最后
+    if (W.default && typeof W.default.scheduled === 'function') {
+      const E = mkG({ items: [M1], tokenFail: true });
+      const sgt = new Date(Date.now() + 8 * 3600e3);
+      E.st.set('schema_version', '999'); E.st.set('backup_month', sgt.toISOString().slice(0, 7)); E.st.set('health_day', sgt.toISOString().slice(0, 10));
+      E.st.set('recurring', JSON.stringify([{ key: 'g', name: 'Gym', amount: 50, currency: 'SGD', cat: 'health', day: 1 }]));
+      const exp = [];
+      E.env.DB.batch = async (l) => l.map((x) => { if (/INTO expenses/.test(x.sql)) exp.push(x.a); return { meta: { changes: 1 } }; });
+      E.env.VAPID_PUBLIC = 'x'; E.env.VAPID_PRIVATE = 'y';
+      let p = null; const ctx = { waitUntil: (x) => { p = x; } };
+      const s = await run(E, async () => { await W.default.scheduled({}, E.env, ctx); await p; return 'done'; });
+      const iRec = s.out.findIndex((l) => /^cron recurring:/.test(l)), iG = s.out.findIndex((l) => /^cron gcal FAILED:/.test(l));
+      (s.r === 'done' && !s.err && exp.length === 1 && E.st.has('push_last') && E.st.get('recurring_day') && iRec >= 0 && iG > iRec && iG === s.out.length - 1 && gcalRows(E).length === 0)
+        ? ok('真的 scheduled()：Google token 过期 → 只多一行「cron gcal FAILED」排在最后；推送扫描、定期账单照样跑完，cron 不 throw', s.out.filter((l) => /^cron/.test(l)).join(' | '))
+        : bad('日历出错挡到别的 cron 任务', `${s.r} · ${s.err && s.err.message} · exp=${exp.length} · push_last=${E.st.get('push_last')} · ${s.out.join(' | ')}`);
+    } else bad('worker 没有 default.scheduled');
   }
 
   return { name: '§D 铁律&健壮', pass, fail, warn: 0, skipped: false };

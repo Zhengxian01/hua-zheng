@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.45";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.46";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -367,12 +367,15 @@ async function gcSyncCal(env, calId, win) {
       ).bind(r.day, r.time, r.end, r.etime, r.title, r.note, r.loc, r.url, r.ext_h, old.id).run();
       updated++;
     } else {
-      await env.DB.prepare(
-        `INSERT INTO events (day, time, title, note, end_day, end_time, kind, notify_min,
+      /* v10.46 INSERT OR IGNORE：v10.46 起 cron 跟 app 可能刚好同一刻都在同步同一本日历 →
+         两边都觉得「这笔是新的」。(cal_id, ext_id) 有 UNIQUE 索引，第二个本来会撞 UNIQUE **抛错**、
+         整次同步被记成「同步失败」（资料其实没事）。现在第二个安静跳过，只算真的写进去的。 */
+      const ins = await env.DB.prepare(
+        `INSERT OR IGNORE INTO events (day, time, title, note, end_day, end_time, kind, notify_min,
            src, ext_id, cal_id, url, loc, ext_h)
          VALUES (?, ?, ?, ?, ?, ?, 'event', NULL, 'gcal', ?, ?, ?, ?, ?)`
       ).bind(r.day, r.time, r.title, r.note, r.end, r.etime, r.ext_id, calId, r.url, r.loc, r.ext_h).run();
-      added++;
+      if (!ins.meta || ins.meta.changes !== 0) added++; else same++;
     }
   }
   /* 剩在 have 里的 = Google 那边已经没了（或移出窗口）→ 删掉。同样只删 src='gcal'。 */
@@ -1297,6 +1300,12 @@ export default {
           }
         }
       } catch (e) { console.log("cron cpf interest FAILED:", e.message); }
+
+      /* ⑦ v10.46 Google 日历后台同步：最多 30 分钟一次（见 cronGcal）。
+         ⚠️ 故意排**最后**：它要打 Google、可能慢 → 放最后就算卡住，推送 / 定期账单 / 备份 / 周报都已经跑完了。
+         失败只记 log + 设置页红字，不 throw 出去。 */
+      try { await cronGcal(env, Date.now()); }
+      catch (e) { console.log("cron gcal FAILED:", e.message); }
     })());
   },
 
@@ -1913,7 +1922,8 @@ export default {
         return json({ ok: true, on: Object.keys(st.cals).length });
       }
 
-      /* 同步。前端在「开 App / 回前台 / 每 5 分钟 / 按按钮」时打这支。 */
+      /* 同步。前端在「开 App / 回前台 / 每 5 分钟 / 按按钮」时打这支。
+         v10.46 起 app 关着时 cron 也会跑同一个 gcSync（最多 30 分钟一次，见 cronGcal）。 */
       if (path === "/api/gcal/sync" && request.method === "POST") {
         try {
           const r = await gcSync(env);
@@ -2668,6 +2678,38 @@ async function cronRecurring(env, nowMs) {
   console.log(`cron recurring: ${dayId} 到期 ${rows.length} 笔 → 新增 ${r.added} · 已存在 ${r.skipped} · 坏资料 ${r.bad}`);
   await putSetting(env, "recurring_day", dayId);   // 写入成功才标记；上面任何一步 throw 都不会走到这里
   return { ran: true, dayId, due: rows.length, ...r };
+}
+
+/* ════ v10.46 Google 日历：cron 在后台定时拉（不用开 app）════
+   以前只有 app 在前台时才同步（开 App / 回前台 / 前台每 5 分钟 / 按钮）→ 你在 Google 加了会，
+   app 没开就一直不会进 D1（12/15 下午加的，12/16 早上开 app 才出现）。
+   现在挂在现成的 5 分钟 cron 上，但**最多 30 分钟真的拉一次**：
+   · 距离「上次同步」（不管是 app 还是 cron 做的，看 gcal.last_sync）或「cron 上次试」（gcal_cron_at）不到 30 分钟 → 跳过。
+     → 你开着 app 时 app 已经在同步，cron 不会重复做；app 关着时最慢约 35 分钟（30 + cron 5 分钟一格）。
+   · 先写 gcal_cron_at 再拉 → 失败（refresh_token 过期 / Google 限速 / 网络）也是 30 分钟后才再试，不会每 5 分钟狂打。
+   · 失败处理照旧：gdAccessToken 记 gdrive.last_error、gcSync 记 gcal.last_error → 设置页照样显示红字「同步失败」，
+     你重新连接 Google 后，下一次 cron 自己就好了。
+   · 实际同步就是 app 按的那支 gcSync（同一个函式）：ext_h 没变不写、(cal_id, ext_id) UNIQUE 去重、只碰 src='gcal'。
+   · 没连 Google / 没勾任何日历 → 完全不动（一次 Google 请求都不打、一笔都不写）。
+   回传 {ran, ...} 方便测试。 */
+const GC_CRON_GAP = 30 * 60 * 1000;
+async function cronGcal(env, nowMs) {
+  const gd = await gdState(env);
+  if (!gd.refresh_token) return { ran: false, why: "not_connected" };
+  const st = await gcState(env);
+  const on = Object.keys(st.cals || {}).filter((k) => st.cals[k]);
+  if (!on.length) return { ran: false, why: "no_cals" };
+  const tr = await env.DB.prepare("SELECT v FROM app_settings WHERE k='gcal_cron_at'").first();
+  const lastTry = tr ? Number(tr.v) || 0 : 0;
+  const lastSync = st.last_sync ? Date.parse(st.last_sync) || 0 : 0;
+  const last = Math.max(lastTry, lastSync);
+  /* 留 1 分钟余量：last_sync 是同步「做完」才写的，会比 gcal_cron_at 晚几秒 →
+     不留余量的话，30 分钟后那格会差几秒被挡、拖到 35 分钟。 */
+  if (nowMs - last < GC_CRON_GAP - 60000) return { ran: false, why: "recent", ago: Math.round((nowMs - last) / 60000) };
+  await putSetting(env, "gcal_cron_at", String(nowMs));   // 先标记再拉：失败也等 30 分钟，不每 5 分钟重试
+  const r = await gcSync(env);
+  console.log(`cron gcal: ${on.length} 本日历 → 新增 ${r.added} · 更新 ${r.updated} · 删除 ${r.removed} · 没变 ${r.same}（${r.ms}ms）`);
+  return { ran: true, ...r };
 }
 
 async function putSetting(env, k, v) {
