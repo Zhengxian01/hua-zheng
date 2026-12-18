@@ -2651,7 +2651,7 @@ async function suiteIron(W) {
      用 Node 内建的**真 SQLite**（node:sqlite）垫成 D1，跑 worker 真的路由（/api/backup · /api/import · /api/fx）：
      备份带退款抵扣 + 设定、灾难还原（空库）数字不变、旧的本机档还原回同一个库不变两份、同一分钟两张车票还是两张、
      设定只补不覆盖、frankfurter 回错不当真缓存。重现了全 app 检查时实测到的 4 个 bug。 */
-  head('§D1u 备份 / 还原 / 汇率（v10.47）');
+  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）');
   let SQ = null;
   try { const ew = process.emitWarning; process.emitWarning = () => {}; try { SQ = await import('node:sqlite'); } finally { process.emitWarning = ew; } } catch (e) { SQ = null; }
   if (!SQ || !SQ.DatabaseSync) bad('这台机的 Node 没有 node:sqlite（要 Node 22.5+）');
@@ -2763,6 +2763,36 @@ async function suiteIron(W) {
       } finally { globalThis.fetch = rf0; }
       (f1 && f1.stale === true && f1.date === null && !cache1 && f2 && f2.date === '2026-12-17' && !f2.stale && Math.abs(f2.rates.MYR - 1 / 3.3) < 1e-9 && cache2 && f3 && f3.date === '2026-12-17')
         ? ok('汇率：frankfurter 回错 → 回保底值 + stale、不写缓存（以前当真缓存 12 小时）；回真的 → 有日期才缓存；之后连不上 → 回上次真的') : bad('汇率缓存不对', `${JSON.stringify(f1)} · cache1=${!!cache1} · ${JSON.stringify(f2 && f2.date)} · ${JSON.stringify(f3 && f3.date)}`);
+
+      /* v10.48 三个入口检查：update 没 ts → 400（以前 D1 500）；空金额 → 400（以前存成 0）；假日期 → 400 / 当没填 */
+      const V = mkDb();
+      const cnt = () => V.db.prepare('SELECT COUNT(*) n FROM expenses').get().n;
+      const good = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T09:30:00+08:00', amount: 12.5, merchant: 'KOPI', category: 'food' }));
+      const gid = good.j && good.j.id;
+      const badAdds = [];
+      for (const b of [{ amount: '' }, { amount: '   ' }, { amount: null }, { amount: undefined }, { amount: 'abc' }, { ts: 'hello' }, { ts: '2026-13-45T09:00:00+08:00' }, { ts: '' }, { ts: 123 }]) {
+        const r = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T10:00:00+08:00', amount: 3, merchant: 'X', ...b }));
+        if (r.status !== 400) badAdds.push(JSON.stringify(b) + '→' + r.status);
+      }
+      const strAmt = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T11:00:00+08:00', amount: '4.20', merchant: 'BREAD' }));
+      (good.status === 200 && gid && !badAdds.length && strAmt.status === 200 && cnt() === 2 && V.db.prepare("SELECT amount FROM expenses WHERE merchant='BREAD'").get().amount === 4.2)
+        ? ok('新增：空金额 / 空白 / null / 乱字 / 假日期 ts / 没 ts → 400 不写库；正常的、字串金额 "4.20" 照旧能存') : bad('新增的入口检查不对', `good=${good.status} bad=[${badAdds.join(' ')}] str=${strAmt.status} n=${cnt()}`);
+
+      const upd = (b) => quietAll(() => call(V, 'POST', '/api/update', { id: gid, amount: 15, currency: 'SGD', category: 'food', merchant: 'KOPI', type: 'expense', ts: '2026-12-18T09:30:00+08:00', ...b }));
+      const snap = () => JSON.stringify(V.db.prepare('SELECT ts, amount FROM expenses WHERE id=?').get(gid));
+      const before = snap();
+      const uNoTs = await upd({ ts: undefined }), uBadTs = await upd({ ts: '2026-02-30T09:00:00+08:00' }), uEmpty = await upd({ amount: '' }), uNull = await upd({ amount: null });
+      const unchanged = snap() === before;
+      const uOk = await upd({ amount: 15, ts: '2026-12-17T20:00:00+08:00' });
+      const after = V.db.prepare('SELECT ts, amount FROM expenses WHERE id=?').get(gid);
+      ([uNoTs, uBadTs, uEmpty, uNull].every((r) => r.status === 400) && unchanged && uOk.status === 200 && after.amount === 15 && after.ts === '2026-12-17T20:00:00+08:00')
+        ? ok('修改：没 ts（以前 500）/ 2 月 30 号 / 空金额 / null 金额 → 400、那笔一动不动；正常修改照旧 200 并写进去') : bad('修改的入口检查不对', `${uNoTs.status} ${uBadTs.status} ${uEmpty.status} ${uNull.status} unchanged=${unchanged} ok=${uOk.status} ${JSON.stringify(after)}`);
+
+      const ev = (b) => quietAll(() => call(V, 'POST', '/api/event', { title: '看牙医', ...b }));
+      const e1 = await ev({ day: '2026-13-45' }), e2 = await ev({ day: '2026-02-29' }), e3 = await ev({ day: '2026-12-20', end: '2026-12-32' }), e4 = await ev({ day: '2026-12-20', end: '2026-12-22' });
+      const evs = V.db.prepare('SELECT day, end_day FROM events ORDER BY id').all();
+      (e1.status === 400 && e2.status === 400 && e3.status === 200 && e4.status === 200 && evs.length === 2 && evs[0].end_day == null && evs[1].end_day === '2026-12-22')
+        ? ok('事项：2026-13-45 / 2026-02-29（不是闰年）→ 400 不写；结束日是假日期 → 当没填（就一天）；正常跨天照旧') : bad('事项的日期检查不对', `${e1.status} ${e2.status} ${e3.status} ${e4.status} ${JSON.stringify(evs)}`);
     } catch (e) { bad('§D1u 整段炸了', String(e && e.stack || e).split('\n').slice(0, 3).join(' | ')); }
   }
 

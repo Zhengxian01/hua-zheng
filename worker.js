@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.47";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.48";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -1594,8 +1594,8 @@ export default {
       /* ---- 新增一笔（手动记账）---- */
       if (path === "/api/expense" && request.method === "POST") {
         const { ts, amount, currency, merchant, card_last4, source, type, category, sub, raw } = body;
-        const amt = Number(amount);
-        if (!ts) return json({ error: "ts required" }, 400);
+        const amt = toAmt(amount);
+        if (!isTs(ts)) return json({ error: "ts 要以真的日期 YYYY-MM-DD 开头" }, 400);   // v10.48 'hello' / '2026-13-45' 不再写进库
         if (!Number.isFinite(amt)) return json({ error: "amount must be a number" }, 400);
         const kind = type === "income" ? "income" : "expense";
         const off = (kind === "income" && body.offset) ? 1 : 0;   // v10.19 只有收入能抵扣支出；支出恒 0
@@ -1612,8 +1612,9 @@ export default {
       if (path === "/api/update" && request.method === "POST") {
         const { id, amount, currency, category, sub, merchant, type, ts, orig_merchant, isPerson, lockPerson } = body;
         if (!id) return json({ error: "id required" }, 400);
-        const amt = Number(amount);
+        const amt = toAmt(amount);
         if (!Number.isFinite(amt)) return json({ error: "amount must be a number" }, 400);
+        if (!isTs(ts)) return json({ error: "ts 要以真的日期 YYYY-MM-DD 开头" }, 400);   // v10.48 以前没 ts → D1 500
         const kind = type === "income" ? "income" : "expense";
         const off = (kind === "income" && body.offset) ? 1 : 0;   // v10.19 支出恒 0；改成支出时 offset 自动清 0
         const res = await env.DB.prepare(
@@ -1699,7 +1700,7 @@ export default {
 
       if (path === "/api/event" && request.method === "POST") {
         const day = String(body.day || "").slice(0, 10);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "day 格式要 YYYY-MM-DD" }, 400);
+        if (!isDay(day)) return json({ error: "day 格式要 YYYY-MM-DD（而且要是真的日期）" }, 400);   // v10.48 挡掉 2026-13-45
         const title = String(body.title || "").trim();
         if (!title) return json({ error: "标题不能空" }, 400);
         const hm = (v) => (v && /^\d{2}:\d{2}$/.test(String(v)) ? String(v) : null);
@@ -1707,7 +1708,7 @@ export default {
         let etime = hm(body.etime);
         const note = body.note != null && String(body.note).trim() ? String(body.note).trim() : null;
         // v7.5 跨天：end_day 只在「真的比 day 晚」时才存，否则一律 null（= 就一天）
-        let end = /^\d{4}-\d{2}-\d{2}$/.test(String(body.end || "")) ? String(body.end) : null;
+        let end = isDay(body.end) ? String(body.end) : null;   // v10.48 假日期当没填
         if (end && end <= day) end = null;
         // v7.9 全天 = 没有开始时间。没开始时间就不该有结束时间。
         if (!time) etime = null;
@@ -3045,6 +3046,17 @@ function isDay(v) {
   if (!DAY_RE.test(t)) return false;
   const d = new Date(t + "T00:00:00Z");
   return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t;
+}
+/* v10.48 /api/expense、/api/update 的入口检查。
+   isTs：开头 10 个字必须是真的日期（后面的时间/时区照旧随便，app 发的是 2026-12-18T09:30:00+08:00）。
+   toAmt：Number('') / Number(null) / Number(' ') 都是 0 → 以前空金额会悄悄存成 0；现在一律 NaN 让路由回 400。 */
+function isTs(v) {
+  return typeof v === "string" && isDay(v.slice(0, 10));
+}
+function toAmt(v) {
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v.trim() !== "") return Number(v);
+  return NaN;
 }
 /* 提醒清单：只收 0..20160（14 天）的整数，去重、由远到近排、最多 5 个。
    由远到近 = [1440, 30]（前1天、前30分）→ 存进 notify_min 的是最后那个（最靠近事件的）。 */
