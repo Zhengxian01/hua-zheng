@@ -1646,14 +1646,23 @@ body.phototheme .vsbox{background:rgba(255,255,255,.05)}
 .ibhint{font-size:11.5px;color:var(--muted);line-height:1.7;margin:12px 2px}
 /* v11.05 「读不到」一键清空 —— 刻意沿用 App 收件箱既有的 danger 按钮设计（跟 .ibminor button.danger 同一套色/圆角/字重），
    不另造一个红药丸。放在提示下方**右对齐**一条：一眼看得到、又不占满整行、不容易误触。 */
-.ibclearbar{display:flex;justify-content:flex-end;margin:8px 2px 2px}
+.ibclearbar{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin:8px 2px 2px}
+/* v11.64 「全部已看」：绿色、在左；「清空本月」红色、在右 —— 一个是安全的（不删），一个会删，颜色跟位置都分开 */
+.ibseen{margin-right:auto;border:1px solid rgba(16,185,129,.30);background:rgba(16,185,129,.10);color:#0f9f6e;border-radius:10px;padding:8px 14px;font-family:inherit;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
+.ibseen:active{background:rgba(16,185,129,.20)}
+.ibseen:disabled{opacity:.4}
+.iblost{margin:8px 2px 2px;padding:9px 12px;border-radius:10px;font-size:12px;line-height:1.6;color:#d0554f;background:rgba(208,85,79,.07);border:1px solid rgba(208,85,79,.22)}
+body.phototheme .iblost{color:#ff9f9f;background:rgba(255,138,132,.10);border-color:rgba(255,138,132,.3)}
+body.phototheme .ibseen{color:#5eead4;border-color:rgba(94,234,212,.35);background:rgba(94,234,212,.12)}
+body.phototheme .ibseen:active{background:rgba(94,234,212,.22)}
 .ibclear{border:1px solid rgba(208,85,79,.22);background:rgba(208,85,79,.06);color:#d0554f;border-radius:10px;padding:8px 14px;font-family:inherit;font-weight:600;font-size:12.5px;cursor:pointer;white-space:nowrap}
 .ibclear:active{background:rgba(208,85,79,.14)}
 .ibclear:disabled{opacity:.4}
 body.phototheme .ibclear{color:#ff8a84;border-color:rgba(255,138,132,.3);background:rgba(255,138,132,.10)}
 body.phototheme .ibclear:active{background:rgba(255,138,132,.18)}
 .ibsum{font-size:11.5px;color:#8FBCFF;font-weight:600;margin-top:3px}
-.ibrow{width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 13px;margin-bottom:8px;font-family:inherit;display:block}
+.ibrow{width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 13px;margin-bottom:8px;font-family:inherit;color:inherit;display:block}
+/* v11.64 修：.ibrow 是 <button>，按钮默认黑字、不跟主题 → 照片 / 深色主题下标题几乎看不见。color:inherit 跟着 body 的主题字色（journal 主题另有 !important 不受影响） */
 .ibrow.done{opacity:.5}
 /* ═══ v9.95 只画看得见的那几行 ═══
    一个月最多 400 封，全部进了 DOM 之后，就算你只看得到 7 行，
@@ -6949,6 +6958,7 @@ async function loadFx(){
      已记录 = 我读懂了、而且已经记进账的（写清楚记了什么）
      读不到 = 我没看懂的（对账单、通知之类），要你自己看
    只留最近 3 个月，更早的 Worker 会自动清掉 —— 邮件原文最占地方。 ============ */
+let IB_LOST=0;
 let INBOX=[], IB_KIND='parsed', IB_MONTH='', IB_MONTHS=[], IB_COUNTS={parsed:0,unparsed:0}, IB_KEEP=3;
 let IB_BADGE=0;   /* v11.21 「读不到且没处理」的总数（全部月份），存下来给首页「等你处理」卡用 */
 /* v11.31 预算「本月知道了」忽略名单 {月key:{分类key:1}}，纯本机存 localStorage —— 只是别再提醒，绝不改预算/账 */
@@ -6993,6 +7003,7 @@ async function loadInbox(opt){
     IB_COUNTS=j.counts||{parsed:0,unparsed:0};
     IB_KEEP=j.keep_months||3;
     const n=j.badge||0;                       /* 红角标 = 所有月份里「读不到且没处理」的总数 */
+    IB_LOST=j.lost||0;                        /* v11.64 其中「真的没记进去的账」几封（全部已看不碰它们） */
     IB_BADGE=n; if(typeof buildTodo==='function')buildTodo(); if(typeof buildSetChips==='function')buildSetChips();   /* v11.21 顺手刷新「等你处理」卡 */
     const nd=document.getElementById('navIbDot'); if(nd)nd.style.display=n?'block':'none';   /* tab 上的红点 */
     if(IB_MONTH)IB_MCACHE[IB_MONTH]={items:INBOX,counts:IB_COUNTS,at:Date.now()};  /* v10.6 存这个月，换回来 0 网络 */
@@ -7077,9 +7088,14 @@ function ibRender(keep){
     _ibHint.textContent='这些邮件我读懂了，已经自动记进账。下面写的是记了什么。';
   }else{
     const _nu=INBOX.filter(x=>x.kind!=='parsed').length;
+    /* v11.64 「✓ 全部已看」：所有月份还没看过的（IB_BADGE）一次标已看，不删。有才显示。
+       提示多一句自动规则：worker 每天把放久了的读不到自动标已看（找不到金额 7 天 / 猜得出金额 30 天 / 真的没记进去的永远不自动）。 */
     _ibHint.innerHTML='这些邮件我没看懂（对账单、通知之类）。要是里面其实有消费，点开自己记一笔。'+
-      (_nu?`<div class="ibclearbar"><button id="ibClearAll" class="ibclear">🗑️ 清空本月读不到</button></div>`:'');
+      '<br>没看过的放 7 天会自动变已看（看得出金额的放 30 天），邮件不会删。'+
+      (IB_LOST?`<div class="iblost">⚠️ 有 ${IB_LOST} 封是真的有钱没记进去（存不进去 / 收信出错），不会自动变已看 —— 点开那封「用这封记一笔」或「重新识别」。</div>`:'')+
+      ((_nu||_ibSeenN())?`<div class="ibclearbar">${_ibSeenN()?`<button id="ibSeenAll" class="ibseen">✓ 全部已看 · ${_ibSeenN()} 封</button>`:''}${_nu?`<button id="ibClearAll" class="ibclear">🗑️ 清空本月</button>`:''}</div>`:'');
     const _cb=document.getElementById('ibClearAll'); if(_cb)_cb.onclick=ibClearAll;
+    const _sb=document.getElementById('ibSeenAll'); if(_sb)_sb.onclick=ibSeenAll;
   }
 
   const el=document.getElementById('ibList');
@@ -7109,6 +7125,29 @@ function ibRender(keep){
 /* v11.05 一键清空「读不到」：删掉**当前这个月**(IB_MONTH)的 unparsed 占位邮件 —— 不是所有月份。
    ⚠️ 只删读不懂的通知，一笔账都不会动（后端 DELETE inbox WHERE kind='unparsed' AND 该月，
    遵守「删邮件不动明细」）。删完清缓存重拉，红角标当场更新。 */
+/* v11.64 「全部已看」能清几封 = 角标 − 真的没记进去的（那几封要你亲自处理，按钮不算它们） */
+function _ibSeenN(){return Math.max(0,(IB_BADGE||0)-(IB_LOST||0));}
+/* v11.64 一键「全部已看」：所有月份的「读不到」标成已看（worker action:'seen-all'，只改 status，一封都不删）。
+   真的有钱没记进去的那几封 worker 不碰，回 kept → 这里明讲还剩几封要你亲自看。 */
+async function ibSeenAll(){
+  if(!LIVE){toast('还没连上 Worker','err');return;}
+  const ok=await askConfirm(`把所有月份 ${_ibSeenN()} 封「读不到」都标成已看？\n（邮件都还在，不会删；之后照样能点开记一笔）`,'全部已看',true);
+  if(!ok)return;
+  const btn=document.getElementById('ibSeenAll'); if(btn){btn.disabled=true;btn.textContent='处理中…';}
+  try{
+    const r=await fetch(`${CONFIG.WORKER_URL}/api/inbox`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:CONFIG.TOKEN,action:'seen-all'})});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();
+    if(typeof j.marked!=='number')throw new Error('Worker 还是旧版');
+    IB_AT=0; IB_MCACHE={};                    /* 作废收件箱缓存，强制重拉 */
+    await loadInbox();
+    ibRender();
+    toast(j.kept?`已标 ${j.marked} 封 · 还有 ${j.kept} 封是真的没记进去的账，要你点开处理`:`已标 ${j.marked} 封为已看`, j.kept?'err':undefined);
+  }catch(e){
+    toast('没标成功：'+(e.message||e),'err');
+    const b=document.getElementById('ibSeenAll'); if(b){b.disabled=false;b.textContent=`✓ 全部已看 · ${_ibSeenN()} 封`;}
+  }
+}
 async function ibClearAll(){
   if(!LIVE){toast('还没连上 Worker','err');return;}
   if(!IB_MONTH){toast('月份还没就绪，稍等一下','err');return;}
@@ -7125,7 +7164,7 @@ async function ibClearAll(){
     toast(`已清空 ${j.deleted||0} 封`);
   }catch(e){
     toast('删除失败，检查网络','err');
-    const b=document.getElementById('ibClearAll'); if(b){b.disabled=false;b.textContent='🗑️ 清空本月读不到';}
+    const b=document.getElementById('ibClearAll'); if(b){b.disabled=false;b.textContent='🗑️ 清空本月';}
   }
 }
 function ibRowHTML(x){
@@ -7340,7 +7379,7 @@ async function openInboxItem(it){
   };
   ibCur=it; ibGuess=null;
   document.getElementById('ibMakeBtn').style.display='block';
-  document.getElementById('ibRetryBtn').style.display = (it.status!=='done') ? 'block' : 'none';   /* v9.66 只对「读不到」显示 */
+  document.getElementById('ibRetryBtn').style.display = (it.kind!=='parsed') ? 'block' : 'none';   /* v9.66 只对「读不到」显示 · v11.64 改看 kind：读不到的被标已看后照样能重新识别 */
   ibScrim.classList.add('show');ibmod.classList.add('show');     /* 先开弹窗：点了一定有反应 */
   /* v9.95 清单走 lite（不带原文）之後，点开这一封才去拿它的原文。
      旧 worker 回的清单本来就带 raw → 这里直接命中，一个请求都不打，行为跟以前一样。 */

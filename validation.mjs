@@ -81,7 +81,7 @@ const WORKER_EXPORTS = [
   /* 周报那组 */ 'weeklyDigest', 'weeklyBody', 'catNameMap', 'catKeyword', 'CAT_DEF_KEYS',
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
-  /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring',
+  /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring', /* v10.49 收件箱 */ 'cronInboxQuiet', 'inboxQuiet',
   /* v10.46 Google 日历 cron */ 'gcSync', 'cronGcal', 'GC_CRON_GAP',
   /* v10.47 备份 / 还原 */ 'MIGRATIONS', 'BACKUP_SETTINGS',
 ];
@@ -2651,7 +2651,7 @@ async function suiteIron(W) {
      用 Node 内建的**真 SQLite**（node:sqlite）垫成 D1，跑 worker 真的路由（/api/backup · /api/import · /api/fx）：
      备份带退款抵扣 + 设定、灾难还原（空库）数字不变、旧的本机档还原回同一个库不变两份、同一分钟两张车票还是两张、
      设定只补不覆盖、frankfurter 回错不当真缓存。重现了全 app 检查时实测到的 4 个 bug。 */
-  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）');
+  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）+ 收件箱（v10.49）');
   let SQ = null;
   try { const ew = process.emitWarning; process.emitWarning = () => {}; try { SQ = await import('node:sqlite'); } finally { process.emitWarning = ew; } } catch (e) { SQ = null; }
   if (!SQ || !SQ.DatabaseSync) bad('这台机的 Node 没有 node:sqlite（要 Node 22.5+）');
@@ -2668,8 +2668,9 @@ async function suiteIron(W) {
         all: async () => ({ results: db.prepare(sql).all(...cv(a)) }),
         run: async () => { const r = db.prepare(sql).run(...cv(a)); return { meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) } }; },
       });
+      // batch 照真 D1：SELECT 那几条回 results（v10.49 收件箱的计数走 batch）
       const DB = { prepare: (s) => stmt(s), exec: async (s) => db.exec(s),
-        batch: async (l) => { db.exec('BEGIN'); try { const o = []; for (const s of l) o.push(await s.run()); db.exec('COMMIT'); return o; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
+        batch: async (l) => { db.exec('BEGIN'); try { const o = []; for (const s of l) o.push(/^\s*select/i.test(s.sql) ? await s.all() : await s.run()); db.exec('COMMIT'); return o; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
       return { db, env: { DB, APP_TOKEN: 't' } };
     };
     const call = async (E, method, p, body) => {
@@ -2793,6 +2794,44 @@ async function suiteIron(W) {
       const evs = V.db.prepare('SELECT day, end_day FROM events ORDER BY id').all();
       (e1.status === 400 && e2.status === 400 && e3.status === 200 && e4.status === 200 && evs.length === 2 && evs[0].end_day == null && evs[1].end_day === '2026-12-22')
         ? ok('事项：2026-13-45 / 2026-02-29（不是闰年）→ 400 不写；结束日是假日期 → 当没填（就一天）；正常跨天照旧') : bad('事项的日期检查不对', `${e1.status} ${e2.status} ${e3.status} ${e4.status} ${JSON.stringify(evs)}`);
+
+      /* v10.49 收件箱「读不到」：放久了自动已看（不删）+「全部已看」。真的有钱没记进去的永远不碰。 */
+      if (typeof W.cronInboxQuiet !== 'function') bad('worker 没有 cronInboxQuiet');
+      else {
+        const Q = mkDb();
+        const NOW = Date.UTC(2026, 11, 18, 4, 0, 0);   // 2026-12-18 12:00 SGT
+        const ago = (d) => new Date(NOW - d * 86400000 + 8 * 3600000).toISOString().replace('Z', '+08:00');
+        const NOAMT = '⚠️ 没读懂这封，正文里也找不到金额', AMT = '⚠️ 没读懂这封，只抓到：SGD 12.00';
+        const seed = [
+          ['a', 10, 'unparsed', 'new', NOAMT],   // 7 天档 → 安静
+          ['b', 3, 'unparsed', 'new', NOAMT],    // 还没 7 天 → 留着
+          ['c', 10, 'unparsed', 'new', AMT],     // 猜得出金额，还没 30 天 → 留着
+          ['d', 40, 'unparsed', 'new', AMT],     // 30 天档 → 安静
+          ['e', 60, 'unparsed', 'new', null],    // 旧邮件没 summary → 当 30 天档 → 安静
+          ['f', 90, 'unparsed', 'new', '⚠️ SGD 5.00 存不进去：D1 error'],   // 真的没记进去 → 永远留着
+          ['g', 90, 'unparsed', 'new', '⚠️ 收信时程序出错，这封没记账：boom'],  // 同上
+          ['h', 90, 'parsed', 'done', 'SGD 3.00 · KOPI'],
+          ['i', 10, null, 'new', NOAMT],          // 旧的 NULL kind 也算读不到 → 安静
+        ];
+        for (const [sub, d, kind, st, sum] of seed) Q.db.prepare('INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary) VALUES (?,?,?,?,?,?,?)').run(ago(d), 'bank', sub, 'raw ' + sub, st, kind, sum);
+        const stOf = () => Object.fromEntries(Q.db.prepare('SELECT subject, status FROM inbox').all().map((r) => [r.subject, r.status]));
+        const r1 = await quietAll(() => W.cronInboxQuiet(Q.env, NOW));
+        const s1 = stOf();
+        const r2 = await quietAll(() => W.cronInboxQuiet(Q.env, NOW + 3600000));          // 同一天再跑 → 不动
+        const badge1 = (await call(Q, 'GET', '/api/inbox?badge=1')).j;
+        const health1 = (await call(Q, 'GET', '/api/health')).j;
+        const want1 = { a: 'done', b: 'new', c: 'new', d: 'done', e: 'done', f: 'new', g: 'new', h: 'done', i: 'done' };
+        (r1.ran && r1.quieted === 4 && r2.ran === false && JSON.stringify(s1) === JSON.stringify(want1) && badge1.badge === 4 && health1.inbox_new === 4)
+          ? ok('自动已看：找不到金额 7 天 / 猜得出金额 30 天 / 旧的没 summary 当 30 天 → 已看；「存不进去」「程序出错」永远不动；一天只跑一次；角标和自检跟着变少') : bad('自动已看规则不对', `${JSON.stringify(r1)} ${JSON.stringify(r2)} ${JSON.stringify(s1)} badge=${badge1 && badge1.badge} health=${health1 && health1.inbox_new}`);
+
+        const n0 = Q.db.prepare('SELECT COUNT(*) n FROM inbox').get().n;
+        const sa = (await quietAll(() => call(Q, 'POST', '/api/inbox', { action: 'seen-all' }))).j;
+        const s2 = stOf(), n1 = Q.db.prepare('SELECT COUNT(*) n FROM inbox').get().n;
+        const badge2 = (await call(Q, 'GET', '/api/inbox?badge=1')).j;
+        const full2 = (await call(Q, 'GET', '/api/inbox?lite=1')).j;
+        (sa && sa.marked === 2 && sa.kept === 2 && s2.b === 'done' && s2.c === 'done' && s2.f === 'new' && s2.g === 'new' && n0 === n1 && n1 === 9 && badge2.badge === 2 && full2.badge === 2 && full2.lost === 2)
+          ? ok('全部已看：所有月份一次标完（一封都没删，9 封都在）；真的没记进去的 2 封不碰、回 kept=2 让 app 讲出来') : bad('全部已看不对', `${JSON.stringify(sa)} ${JSON.stringify(s2)} n=${n0}->${n1} badge=${badge2 && badge2.badge}`);
+      }
     } catch (e) { bad('§D1u 整段炸了', String(e && e.stack || e).split('\n').slice(0, 3).join(' | ')); }
   }
 
@@ -3815,6 +3854,41 @@ async function suiteEdit() {
       await pg.unroute('**/api/backup**');
       (dlJ.version === 4 && dlJ.expenses[0].hash === 'ocbcrf:1' && dlJ.expenses[0].offset === 1 && dlJ.events.length === 1 && dlJ.settings && dlJ.orules)
         ? ok('导出 JSON = worker 的完整备份（带 hash / offset / 事项 / 设定）→ 还原回同一个库不会变两份') : bad('导出 JSON 还是旧的 DATA 版', dlTxt.slice(0, 160));
+    }
+
+    // 7) v11.64 收件箱「✓ 全部已看」：读不到 tab 有没看过的才出现、绿色在左；按了走确认框 → seen-all；还剩真没记进去的要讲出来
+    {
+      let badgeN = 44, posted = null;
+      const IBH = { 'Access-Control-Allow-Origin': '*' };
+      await pg.route('**/api/inbox**', async (rt) => {
+        const rq = rt.request();
+        if (rq.method() === 'POST') {
+          const pj = JSON.parse(rq.postData() || '{}');
+          if (pj.action !== 'seen-all') return rt.fulfill({ status: 200, contentType: 'application/json', headers: IBH, body: JSON.stringify({ ok: true, raw: 'eStatement body' }) });
+          posted = pj; badgeN = 2;
+          return rt.fulfill({ status: 200, contentType: 'application/json', headers: IBH, body: JSON.stringify({ ok: true, marked: 42, kept: 2 }) });
+        }
+        const items = [{ id: 7, ts: '2026-12-10T09:00:00+08:00', sender: 'b', subject: 'eStatement', status: 'done', kind: 'unparsed', summary: '⚠️ 没读懂这封，正文里也找不到金额' }];
+        return rt.fulfill({ status: 200, contentType: 'application/json', headers: IBH, body: JSON.stringify({ items, months: [{ m: '2026-12', n: 1 }], month: '2026-12', counts: { parsed: 0, unparsed: 1 }, badge: badgeN, lost: 2, keep_months: 13 }) });
+      });
+      const ib1 = await pg.evaluate(async () => {
+        IB_KIND = 'unparsed'; IB_AT = 0; IB_MCACHE = {}; await loadInbox(); ibRender();
+        const sb = document.getElementById('ibSeenAll'), cb = document.getElementById('ibClearAll');
+        const bar = sb && sb.parentElement;
+        return { seen: sb ? sb.textContent : null, clear: cb ? cb.textContent : null, firstIsSeen: !!(bar && bar.firstElementChild === sb) };
+      });
+      await pg.evaluate(() => document.getElementById('ibSeenAll').click());
+      await pg.waitForTimeout(250);
+      const dlg = await pg.evaluate(() => ({ msg: document.getElementById('okMsg').textContent, yes: document.getElementById('okYes').textContent, safe: document.getElementById('okYes').classList.contains('safe') }));
+      await pg.evaluate(() => document.getElementById('okYes').click());
+      await pg.waitForTimeout(600);
+      const ib2 = await pg.evaluate(() => ({ toast: document.getElementById('toast').textContent, seen: (document.getElementById('ibSeenAll') || {}).textContent || null, lost: (document.querySelector('.iblost') || {}).textContent || '' }));
+      // 被标已看的「读不到」照样能重新识别（以前看 status，标了已看就没这颗按钮）
+      const retry = await pg.evaluate(async () => { await openInboxItem(INBOX[0]); const v = document.getElementById('ibRetryBtn').style.display; ibClose(); return v; });
+      await pg.unroute('**/api/inbox**');
+      await pg.evaluate(() => { IB_KIND = 'parsed'; });
+      (ib1.seen && ib1.seen.includes('42') && ib1.firstIsSeen && ib1.clear && /清空本月/.test(ib1.clear) && /42 封/.test(dlg.msg) && /不会删/.test(dlg.msg) && dlg.safe && posted && posted.action === 'seen-all' && /还有 2 封/.test(ib2.toast) && ib2.seen === null && /2 封是真的有钱没记进去/.test(ib2.lost) && retry === 'block')
+        ? ok('收件箱「✓ 全部已看 · 42 封」（44 封减掉 2 封真没记进去的）：绿色在左、清空本月在右；确认框讲明不删；按完按钮消失、改成红字讲还有 2 封要亲自处理；标了已看的照样能重新识别') : bad('全部已看按钮不对', `${JSON.stringify(ib1)} ${JSON.stringify(dlg)} ${JSON.stringify(posted)} ${JSON.stringify(ib2)} retry=${retry}`);
     }
 
     errs.length ? bad(`过程有 ${errs.length} 条报错`, errs.slice(0, 4).join('\n     ')) : ok('全程 0 报错');
