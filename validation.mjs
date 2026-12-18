@@ -82,6 +82,8 @@ const WORKER_EXPORTS = [
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
   /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring',
+  /* v10.46 Google 日历 cron */ 'gcSync', 'cronGcal', 'GC_CRON_GAP',
+  /* v10.47 备份 / 还原 */ 'MIGRATIONS', 'BACKUP_SETTINGS',
 ];
 const PREAMBLE = `globalThis.addEventListener = globalThis.addEventListener || (() => {});
 globalThis.caches = globalThis.caches || { default: { match: async()=>null, put: async()=>{} } };\n`;
@@ -2480,6 +2482,320 @@ async function suiteIron(W) {
     }
   }
 
+  /* ── §D1s v10.46 Google 日历：cron 在后台定时拉 ──
+     用内存 D1（events 照 SQLite 的规矩：(cal_id, ext_id) UNIQUE，普通 INSERT 撞了会抛错、OR IGNORE 会跳过）
+     + 假的 Google（token / events 两支）跑真的 cronGcal / gcSync / scheduled()。
+     重现 12/15 那次：Google 加了一笔、app 没开 → cron 最慢 35 分钟内要拉进来。 */
+  head('§D1s Google 日历 cron（v10.46）');
+  if (typeof W.cronGcal !== 'function' || typeof W.gcSync !== 'function') bad('worker 没导出 cronGcal / gcSync');
+  else {
+    const GAP = W.GC_CRON_GAP, MIN = 60000;
+    const CAL = 'me@gmail.com';
+    const gEv = (id, title, s, e, allDay) => allDay
+      ? { id, status: 'confirmed', summary: title, start: { date: s }, end: { date: e } }
+      : { id, status: 'confirmed', summary: title, start: { dateTime: s }, end: { dateTime: e } };
+    const mkG = (opt = {}) => {
+      const st = new Map(), ev = [], sqls = [], calls = { token: 0, events: 0 }; let nid = 100;
+      if (opt.connected !== false) st.set('gdrive', JSON.stringify({ refresh_token: 'r', last_backup: '2026-12-01T00:00:00Z' }));
+      st.set('gcal', JSON.stringify({ cals: opt.noCals ? {} : { [CAL]: true }, seen: [CAL] }));
+      ev.push({ id: 1, day: '2026-12-15', time: '09:00', title: '我自己建的', src: null, cal_id: null, ext_id: null, ext_h: null, kind: 'reminder', notify_min: 15 });
+      const G = { items: opt.items || [], tokenFail: !!opt.tokenFail };
+      const ok200 = (j) => ({ ok: true, status: 200, json: async () => j, text: async () => JSON.stringify(j) });
+      const fetchMock = async (u) => {
+        u = String(u);
+        if (u.startsWith('https://oauth2.googleapis.com/token')) { calls.token++; return ok200(G.tokenFail ? { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } : { access_token: 'at' }); }
+        if (u.includes('/calendar/v3/calendars/')) { calls.events++; await Promise.resolve(); return ok200({ items: G.items.map((x) => ({ ...x })) }); }
+        throw new Error('没预期的 fetch: ' + u);
+      };
+      const stmt = (sql, a = []) => ({
+        sql, a, bind: (...b) => stmt(sql, b),
+        first: async () => { sqls.push(sql); const m = sql.match(/FROM app_settings WHERE k='([^']+)'/); return m && st.has(m[1]) ? { v: st.get(m[1]) } : null; },
+        all: async () => {
+          sqls.push(sql); await Promise.resolve();
+          if (/SELECT id, ext_id, ext_h FROM events WHERE src='gcal' AND cal_id=\?/.test(sql)) return { results: ev.filter((x) => x.src === 'gcal' && x.cal_id === a[0]).map((x) => ({ id: x.id, ext_id: x.ext_id, ext_h: x.ext_h })) };
+          if (/SELECT DISTINCT cal_id FROM events WHERE src='gcal'/.test(sql)) return { results: [...new Set(ev.filter((x) => x.src === 'gcal').map((x) => x.cal_id))].map((c) => ({ cal_id: c })) };
+          return { results: [] };
+        },
+        run: async () => {
+          sqls.push(sql); await Promise.resolve();
+          if (/INTO app_settings/.test(sql)) { st.set(a[0], a[1]); return { meta: { changes: 1 } }; }
+          if (/INSERT (OR IGNORE )?INTO events/.test(sql)) {
+            const [day, time, title, note, end_day, end_time, ext_id, cal_id, url, loc, ext_h] = a;
+            if (ev.some((x) => x.ext_id != null && x.cal_id === cal_id && x.ext_id === ext_id)) {
+              if (/OR IGNORE/.test(sql)) return { meta: { changes: 0 } };
+              throw new Error('D1_ERROR: UNIQUE constraint failed: events.cal_id, events.ext_id');
+            }
+            ev.push({ id: nid++, day, time, title, note, end_day, end_time, kind: 'event', notify_min: null, src: 'gcal', ext_id, cal_id, url, loc, ext_h });
+            return { meta: { changes: 1 } };
+          }
+          if (/^UPDATE events SET day=\?.*WHERE id=\? AND src='gcal'/s.test(sql)) {
+            const x = ev.find((y) => y.id === a[9] && y.src === 'gcal'); if (!x) return { meta: { changes: 0 } };
+            Object.assign(x, { day: a[0], time: a[1], end_day: a[2], end_time: a[3], title: a[4], note: a[5], loc: a[6], url: a[7], ext_h: a[8] });
+            return { meta: { changes: 1 } };
+          }
+          const del = (f) => { const n0 = ev.length; for (let i = ev.length - 1; i >= 0; i--) if (f(ev[i])) ev.splice(i, 1); return { meta: { changes: n0 - ev.length } }; };
+          if (/DELETE FROM events WHERE id=\? AND src='gcal'/.test(sql)) return del((x) => x.id === a[0] && x.src === 'gcal');
+          if (/DELETE FROM events WHERE src='gcal' AND \(day < \? OR day > \?\)/.test(sql)) return del((x) => x.src === 'gcal' && (x.day < a[0] || x.day > a[1]));
+          if (/DELETE FROM events WHERE src='gcal' AND cal_id=\?/.test(sql)) return del((x) => x.src === 'gcal' && x.cal_id === a[0]);
+          return { meta: { changes: 0 } };
+        },
+      });
+      return { env: { DB: { prepare: (s) => stmt(s), exec: async () => ({}), batch: async (l) => Promise.all(l.map((x) => x.run())) }, GD_CLIENT_ID: 'id', GD_CLIENT_SECRET: 'sec' }, st, ev, sqls, calls, G, fetchMock };
+    };
+    const gcalRows = (E) => E.ev.filter((x) => x.src === 'gcal');
+    const evWrites = (E, from) => E.sqls.slice(from).filter((q) => /^\s*(INSERT|UPDATE|DELETE)[^]*\bevents\b/.test(q) && !/day < \? OR day > \?/.test(q)).length;
+    const realFetch = globalThis.fetch;
+    const run = async (E, fn) => {
+      const lg = console.log, out = []; console.log = (...m) => out.push(m.join(' ')); globalThis.fetch = E.fetchMock;
+      try { return { r: await fn(), out }; } catch (e) { return { err: e, out }; } finally { console.log = lg; globalThis.fetch = realFetch; }
+    };
+    const M1 = gEv('m1', '周会', '2026-12-17T10:00:00+08:00', '2026-12-17T11:00:00+08:00');
+    const M2 = gEv('m2', '新加坡假期', '2026-12-25', '2026-12-26', true);
+    const M3 = gEv('m3', '12/15 下午加的会', '2026-12-18T15:00:00+08:00', '2026-12-18T16:00:00+08:00');
+
+    // ① 没连 Google / 没勾日历 → 完全不动：一次 Google 请求都不打、一笔都不写
+    {
+      const A = mkG({ connected: false, items: [M1] }); const a = await run(A, () => W.cronGcal(A.env, Date.now()));
+      const B = mkG({ noCals: true, items: [M1] }); const b = await run(B, () => W.cronGcal(B.env, Date.now()));
+      (a.r && a.r.ran === false && b.r && b.r.ran === false && A.calls.token + A.calls.events + B.calls.token + B.calls.events === 0 && !A.st.has('gcal_cron_at') && !B.st.has('gcal_cron_at') && gcalRows(A).length + gcalRows(B).length === 0)
+        ? ok('没连 Google / 没勾任何日历 → cron 完全不动（0 次 Google 请求、0 笔写入）') : bad('没连也在跑', `${JSON.stringify(a.r)} · ${JSON.stringify(b.r)} · ${JSON.stringify(A.calls)} ${JSON.stringify(B.calls)}`);
+    }
+    // ② 重现 12/15：app 一直没开。第一格拉进来；Google 加了一笔 → 5 分钟后跳过、30 分钟后那格拉进来；一笔都不重复
+    {
+      const E = mkG({ items: [M1, M2] }); const t0 = Date.now();
+      const a = await run(E, () => W.cronGcal(E.env, t0));
+      const rows1 = gcalRows(E);
+      const m1 = rows1.find((x) => x.ext_id === 'm1'), m2 = rows1.find((x) => x.ext_id === 'm2');
+      (a.r && a.r.ran && a.r.added === 2 && rows1.length === 2 && m1 && m1.day === '2026-12-17' && m1.time === '10:00' && m1.end_time === '11:00' && m1.kind === 'event' && m2 && m2.day === '2026-12-25' && m2.end_day == null && m2.time == null && E.st.get('gcal_cron_at') === String(t0) && JSON.parse(E.st.get('gcal')).last_sync)
+        ? ok('app 没开，cron 第一格就把 Google 的 2 笔拉进 events（时间 SGT、全天事项不多一天），记 gcal_cron_at + last_sync') : bad('第一次拉不对', `${JSON.stringify(a.r || String(a.err))} · ${JSON.stringify(rows1)}`);
+      (a.out.some((l) => /^cron gcal: 1 本日历 → 新增 2 · 更新 0 · 删除 0 · 没变 0/.test(l))) ? ok('log：「cron gcal: 1 本日历 → 新增 2 · 更新 0 · 删除 0 · 没变 0（…ms）」', a.out.join(' | ')) : bad('log 不对', a.out.join(' | '));
+      E.G.items = [M1, M2, M3];                                       // 你在 Google 加了一笔
+      const c0 = E.calls.events;
+      const b = await run(E, () => W.cronGcal(E.env, t0 + 5 * MIN));
+      const skipped5 = b.r && b.r.ran === false && b.r.why === 'recent' && E.calls.events === c0 && !gcalRows(E).some((x) => x.ext_id === 'm3');
+      const w0 = E.sqls.length;
+      const c = await run(E, () => W.cronGcal(E.env, t0 + GAP));
+      const rows3 = gcalRows(E);
+      (GAP === 30 * MIN && skipped5 && c.r && c.r.ran && c.r.added === 1 && c.r.same === 2 && rows3.length === 3 && rows3.filter((x) => x.ext_id === 'm3').length === 1 && evWrites(E, w0) === 1)
+        ? ok('Google 新加一笔：5 分钟那格跳过（30 分钟间隔）、30 分钟那格拉进来 → 新增 1 · 没变 2，只写 1 笔') : bad('新加的那笔没在 30 分钟内进来', `skip5=${skipped5} · ${JSON.stringify(c.r || String(c.err))} · writes=${evWrites(E, w0)}`);
+      // 再跑一次，Google 没变 → 0 笔写入、行数不变（去重 + ext_h 没变不写）
+      const w1 = E.sqls.length;
+      const d = await run(E, () => W.cronGcal(E.env, t0 + 2 * GAP));
+      (d.r && d.r.ran && d.r.added === 0 && d.r.updated === 0 && d.r.removed === 0 && d.r.same === 3 && gcalRows(E).length === 3 && evWrites(E, w1) === 0)
+        ? ok('Google 没变 → 拉了但 events 0 笔写入、还是 3 行（不重复写）') : bad('没变还在写 / 重复', `${JSON.stringify(d.r || String(d.err))} · writes=${evWrites(E, w1)} · rows=${gcalRows(E).length}`);
+      // Google 改了标题 → 更新那一行，不新增
+      E.G.items = [{ ...M1, summary: '周会（改时间）', start: { dateTime: '2026-12-17T14:00:00+08:00' }, end: { dateTime: '2026-12-17T15:00:00+08:00' } }, M2, M3];
+      const e = await run(E, () => W.cronGcal(E.env, t0 + 3 * GAP));
+      const m1b = gcalRows(E).find((x) => x.ext_id === 'm1');
+      (e.r && e.r.updated === 1 && e.r.added === 0 && gcalRows(E).length === 3 && m1b.title === '周会（改时间）' && m1b.time === '14:00' && m1b.id === m1.id)
+        ? ok('Google 改了时间/标题 → 同一行 UPDATE（id 不变 → 你设的提醒还挂在上面），不新增') : bad('改动处理不对', `${JSON.stringify(e.r || String(e.err))} · ${JSON.stringify(m1b)}`);
+      // Google 删了 → 只删那一笔 gcal；你自己建的那笔不动
+      E.G.items = [M2, M3];
+      const f = await run(E, () => W.cronGcal(E.env, t0 + 4 * GAP));
+      const mine = E.ev.find((x) => x.id === 1);
+      (f.r && f.r.removed === 1 && gcalRows(E).length === 2 && mine && mine.title === '我自己建的' && mine.kind === 'reminder' && mine.notify_min === 15)
+        ? ok('Google 删了 → 只删那笔 gcal 快取；你自己建的事项一个字没动') : bad('删除处理不对 / 动到自己建的', `${JSON.stringify(f.r || String(f.err))} · ${JSON.stringify(mine)}`);
+    }
+    // ③ app 刚同步过 → cron 不重复做（看 gcal.last_sync，不管是谁做的）
+    {
+      const E = mkG({ items: [M1] });
+      await run(E, () => W.gcSync(E.env));                              // = app 打 /api/gcal/sync
+      const c0 = E.calls.events + E.calls.token;
+      const a = await run(E, () => W.cronGcal(E.env, Date.now() + 10 * MIN));
+      const b = await run(E, () => W.cronGcal(E.env, Date.now() + GAP + MIN));
+      (a.r && a.r.ran === false && a.r.why === 'recent' && E.calls.events + E.calls.token === c0 + 2 && b.r && b.r.ran && gcalRows(E).length === 1)
+        ? ok('app 10 分钟前刚同步过 → cron 跳过（0 次 Google 请求）；超过 30 分钟才轮到 cron') : bad('app 刚同步完 cron 又重拉', `${JSON.stringify(a.r)} · ${JSON.stringify(b.r)} · calls=${JSON.stringify(E.calls)}`);
+    }
+    // ④ app 跟 cron 同一刻都在同步 → 同一笔只有一行，而且两边都不报「同步失败」
+    {
+      const E = mkG({ items: [M1, M3] });
+      const both = await run(E, () => Promise.allSettled([W.gcSync(E.env), W.gcSync(E.env)]));
+      const [x, y] = both.r || [];
+      const ins = E.sqls.filter((q) => /INTO events/.test(q)).length;
+      (x && y && x.status === 'fulfilled' && y.status === 'fulfilled' && ins === 4 && gcalRows(E).length === 2 && x.value.added + y.value.added === 2 && !JSON.parse(E.st.get('gcal')).last_error)
+        ? ok('两边同时同步、都以为是新的（各 INSERT 2 次）→ UNIQUE + OR IGNORE：events 只有 2 行、两边都成功、不记「同步失败」') : bad('同时同步出重复 / 报错', `${x && (x.reason || '').toString()} · ${y && (y.reason || '').toString()} · ins=${ins} · rows=${gcalRows(E).length}`);
+    }
+    // ⑤ refresh_token 过期：照旧记 gdrive.last_error + gcal.last_error（设置页红字），events 不动；5 分钟后不重试、30 分钟后才再试
+    {
+      const E = mkG({ items: [M1], tokenFail: true }); const t0 = Date.now();
+      const a = await run(E, () => W.cronGcal(E.env, t0));
+      const gd = JSON.parse(E.st.get('gdrive')), gc = JSON.parse(E.st.get('gcal'));
+      const firstOk = a.err && /刷新 token 失败/.test(a.err.message) && gd.last_error === 'invalid_grant' && gd.refresh_token === 'r' && gc.last_error && !gc.last_sync && E.calls.token === 1 && E.calls.events === 0 && gcalRows(E).length === 0 && E.st.get('gcal_cron_at') === String(t0);
+      const b = await run(E, () => W.cronGcal(E.env, t0 + 5 * MIN));
+      const c = await run(E, () => W.cronGcal(E.env, t0 + 25 * MIN));
+      const noStorm = b.r && b.r.ran === false && c.r && c.r.ran === false && E.calls.token === 1;
+      E.G.tokenFail = false;                                             // 你回设置页「重新连接 Google」
+      const d = await run(E, () => W.cronGcal(E.env, t0 + GAP));
+      (firstOk && noStorm && d.r && d.r.ran && d.r.added === 1 && !JSON.parse(E.st.get('gcal')).last_error)
+        ? ok('refresh_token 过期：照旧记 last_error（设置页红字）、不删资料；5/25 分钟不重试（不狂打 Google）；重新连接后下一次 cron 自己恢复') : bad('token 过期处理不对', `first=${firstOk} storm=${!noStorm} · ${a.err && a.err.message} · ${JSON.stringify(gd)} · ${JSON.stringify(d.r || String(d.err))}`);
+    }
+    // ⑥ 真的 scheduled()：Google 那步出错也挡不住前面的推送标记 / 定期账单；cron 本身不 throw；日历那步排最后
+    if (W.default && typeof W.default.scheduled === 'function') {
+      const E = mkG({ items: [M1], tokenFail: true });
+      const sgt = new Date(Date.now() + 8 * 3600e3);
+      E.st.set('schema_version', '999'); E.st.set('backup_month', sgt.toISOString().slice(0, 7)); E.st.set('health_day', sgt.toISOString().slice(0, 10));
+      E.st.set('recurring', JSON.stringify([{ key: 'g', name: 'Gym', amount: 50, currency: 'SGD', cat: 'health', day: 1 }]));
+      const exp = [];
+      E.env.DB.batch = async (l) => l.map((x) => { if (/INTO expenses/.test(x.sql)) exp.push(x.a); return { meta: { changes: 1 } }; });
+      E.env.VAPID_PUBLIC = 'x'; E.env.VAPID_PRIVATE = 'y';
+      let p = null; const ctx = { waitUntil: (x) => { p = x; } };
+      const s = await run(E, async () => { await W.default.scheduled({}, E.env, ctx); await p; return 'done'; });
+      const iRec = s.out.findIndex((l) => /^cron recurring:/.test(l)), iG = s.out.findIndex((l) => /^cron gcal FAILED:/.test(l));
+      (s.r === 'done' && !s.err && exp.length === 1 && E.st.has('push_last') && E.st.get('recurring_day') && iRec >= 0 && iG > iRec && iG === s.out.length - 1 && gcalRows(E).length === 0)
+        ? ok('真的 scheduled()：Google token 过期 → 只多一行「cron gcal FAILED」排在最后；推送扫描、定期账单照样跑完，cron 不 throw', s.out.filter((l) => /^cron/.test(l)).join(' | '))
+        : bad('日历出错挡到别的 cron 任务', `${s.r} · ${s.err && s.err.message} · exp=${exp.length} · push_last=${E.st.get('push_last')} · ${s.out.join(' | ')}`);
+    } else bad('worker 没有 default.scheduled');
+  }
+
+  /* ── §D1u v10.47 备份 / 还原 / 汇率 ──
+     用 Node 内建的**真 SQLite**（node:sqlite）垫成 D1，跑 worker 真的路由（/api/backup · /api/import · /api/fx）：
+     备份带退款抵扣 + 设定、灾难还原（空库）数字不变、旧的本机档还原回同一个库不变两份、同一分钟两张车票还是两张、
+     设定只补不覆盖、frankfurter 回错不当真缓存。重现了全 app 检查时实测到的 4 个 bug。 */
+  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）');
+  let SQ = null;
+  try { const ew = process.emitWarning; process.emitWarning = () => {}; try { SQ = await import('node:sqlite'); } finally { process.emitWarning = ew; } } catch (e) { SQ = null; }
+  if (!SQ || !SQ.DatabaseSync) bad('这台机的 Node 没有 node:sqlite（要 Node 22.5+）');
+  else if (!W.default || !Array.isArray(W.MIGRATIONS) || !Array.isArray(W.BACKUP_SETTINGS)) bad('worker 没导出 MIGRATIONS / BACKUP_SETTINGS');
+  else {
+    const mkDb = () => {
+      const db = new SQ.DatabaseSync(':memory:');
+      for (const m of W.MIGRATIONS) { try { db.exec(m); } catch (e) {} }   // 跟 ensureSchema 一样：每条都跑，撞了吞掉
+      db.prepare("INSERT OR REPLACE INTO app_settings (k, v) VALUES ('schema_version', ?)").run(String(W.MIGRATIONS.length));
+      const cv = (a) => a.map((v) => { if (v === undefined) throw new Error("D1_TYPE_ERROR: Type 'undefined' not supported"); return typeof v === 'boolean' ? (v ? 1 : 0) : v; });
+      const stmt = (sql, a = []) => ({
+        sql, bind: (...b) => stmt(sql, b),
+        first: async () => db.prepare(sql).get(...cv(a)) ?? null,
+        all: async () => ({ results: db.prepare(sql).all(...cv(a)) }),
+        run: async () => { const r = db.prepare(sql).run(...cv(a)); return { meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) } }; },
+      });
+      const DB = { prepare: (s) => stmt(s), exec: async (s) => db.exec(s),
+        batch: async (l) => { db.exec('BEGIN'); try { const o = []; for (const s of l) o.push(await s.run()); db.exec('COMMIT'); return o; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
+      return { db, env: { DB, APP_TOKEN: 't' } };
+    };
+    const call = async (E, method, p, body) => {
+      const u = 'https://w.test' + p + (method !== 'POST' ? (p.includes('?') ? '&' : '?') + 'token=t' : '');
+      const r = await W.default.fetch(new Request(u, method === 'POST' ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 't', ...body }) } : { method }), E.env, { waitUntil() {}, passThroughOnException() {} });
+      return { status: r.status, j: await r.json().catch(() => null) };
+    };
+    const quietAll = async (fn) => { const lg = console.log; console.log = () => {}; try { return await fn(); } finally { console.log = lg; } };
+    const rowsOf = (E) => E.db.prepare("SELECT ts, amount, currency, merchant, hash, COALESCE(type,'expense') AS type, COALESCE(offset,0) AS offset FROM expenses ORDER BY ts, hash").all();
+    const net = (E, ym) => Math.round(E.db.prepare(`SELECT SUM(CASE WHEN COALESCE(type,'expense')='expense' THEN amount WHEN offset=1 THEN -amount ELSE 0 END) s FROM expenses WHERE substr(ts,1,7)=?`).get(ym).s * 100) / 100;
+    const BANK = [
+      { ts: '2026-12-05T08:10:00+08:00', amount: 1.9, merchant: 'BUS/MRT', source: 'ocbc', hash: 'ocbc:a1', category: 'transport' },
+      { ts: '2026-12-05T08:10:00+08:00', amount: 1.9, merchant: 'BUS/MRT', source: 'ocbc', hash: 'ocbc:a2', category: 'transport' },   // 同一分钟两张票
+      { ts: '2026-12-06T12:00:00+08:00', amount: 100, merchant: 'SHOPEE SG', source: 'ocbc', hash: 'ocbc:b1', category: 'shop' },
+      { ts: '2026-12-07T12:00:00+08:00', amount: 40, merchant: 'Refund', source: 'ocbc', hash: 'ocbcrf:c1', type: 'income', offset: 1, category: 'shop' },
+      { ts: '2026-12-08T12:00:00+08:00', amount: 4178.5, merchant: 'SALARY', source: 'ocbc', hash: 'ocbcrf:s1', type: 'income', category: 'salary' },
+    ];
+    const CPF = { prStart: '2026-02', bal: { oa: 1000, sa: 500, ma: 300 } };
+    const seed = async (E) => quietAll(async () => {
+      await call(E, 'POST', '/api/import', { expenses: BANK });
+      E.db.prepare("INSERT INTO offset_rules (merchant_key, offset) VALUES ('REFUND', 1)").run();
+      await call(E, 'POST', '/api/settings', { prefs: { theme: 'dark', cpf: CPF } });
+      await call(E, 'POST', '/api/budgets', { budgets: { food: 400, invest: 850 } });
+      await call(E, 'POST', '/api/recurring', { rec: [{ key: 'a', name: 'Singtel', amount: 19.9, currency: 'SGD', cat: 'subs', day: 1 }] });
+      await call(E, 'POST', '/api/event', { day: '2026-12-20', time: '10:00', title: '牙医' });
+      E.db.prepare("INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary) VALUES ('2026-12-03T09:00:00+08:00','x@bank','读不到的那封','SGD 88.00 某商家','new','unparsed',NULL)").run();
+      E.db.prepare("INSERT INTO app_settings (k, v) VALUES ('retention', '{\"on\":true,\"months\":13}')").run();
+    });
+    try {
+      // ① Drive / 本机备份（同一个 buildBackup）：带 offset、商家默认抵扣、CPF / 预算 / 定期账单；不带 OAuth 钥匙、不带 retention
+      const A = mkDb(); await seed(A);
+      A.db.prepare("INSERT INTO app_settings (k, v) VALUES ('gdrive', '{\"refresh_token\":\"secret\"}')").run();
+      const bk = (await quietAll(() => call(A, 'GET', '/api/backup'))).j;
+      const rf = bk && bk.expenses.find((r) => r.hash === 'ocbcrf:c1');
+      const tp = (bk && bk.settings && JSON.parse(bk.settings.theme_prefs || '{}')) || {};
+      (bk && bk.version === 4 && rf && rf.offset === 1 && bk.orules && bk.orules.REFUND === 1 && tp.cpf && tp.cpf.bal.oa === 1000 && JSON.parse(bk.settings.budgets).invest === 850 && JSON.parse(bk.settings.recurring)[0].name === 'Singtel' && !('gdrive' in bk.settings) && !('retention' in bk.settings) && !JSON.stringify(bk).includes('secret'))
+        ? ok('备份带退款抵扣 offset、商家默认抵扣、CPF / 预算 / 定期账单；不带 Google 钥匙、不带「只留一年」开关') : bad('备份内容不对', JSON.stringify({ v: bk && bk.version, rf, orules: bk && bk.orules, keys: bk && bk.settings && Object.keys(bk.settings) }));
+
+      // ② 灾难还原：备份 → 全新空库（照 app 的 apiImport 送法）→ 数字一模一样
+      const B = mkDb();
+      const r2 = (await quietAll(() => call(B, 'POST', '/api/import', { expenses: bk.expenses, rules: bk.rules, categories: bk.categories, events: bk.events, inbox: bk.inbox, orules: bk.orules, settings: bk.settings }))).j;
+      const tpB = JSON.parse((B.db.prepare("SELECT v FROM app_settings WHERE k='theme_prefs'").get() || {}).v || '{}');
+      (net(A, '2026-12') === 63.8 && net(B, '2026-12') === 63.8 && JSON.stringify(rowsOf(A)) === JSON.stringify(rowsOf(B)) && r2.events_added === 1 && r2.inbox_added === 1 && r2.orules_added === 1
+        && tpB.cpf && tpB.cpf.bal.ma === 300 && B.db.prepare("SELECT offset FROM offset_rules WHERE merchant_key='REFUND'").get().offset === 1 && !B.db.prepare("SELECT 1 FROM app_settings WHERE k='retention'").get())
+        ? ok('灾难还原到空库：5 笔逐栏相同、12 月净支出 63.80 不变（退款抵扣还在）；事项 / 收件箱 / 商家默认抵扣 / CPF 都回来了；不还原「只留一年」', `新增 ${r2.added} · 事项 ${r2.events_added} · 邮件 ${r2.inbox_added} · 设定 ${r2.settings_added}`)
+        : bad('灾难还原后不一样', `净支出 ${net(A, '2026-12')} → ${net(B, '2026-12')} · ${JSON.stringify(r2)}`);
+
+      // ③ 同一份备份再还原一次 → 什么都不多
+      const n3 = rowsOf(B).length;
+      const r3 = (await quietAll(() => call(B, 'POST', '/api/import', { expenses: bk.expenses, events: bk.events, inbox: bk.inbox, orules: bk.orules, settings: bk.settings }))).j;
+      (r3.added === 0 && r3.events_added === 0 && r3.inbox_added === 0 && r3.settings_added === 0 && rowsOf(B).length === n3) ? ok('同一份备份还原两次：0 笔 / 0 事项 / 0 邮件 / 0 设定，不会变两份') : bad('还原两次变两份', JSON.stringify(r3));
+
+      // ④ 设定只补不覆盖：库里已经有的（新改的预算 / CPF）不会被旧备份洗回去
+      const C = mkDb();
+      C.db.prepare("INSERT INTO app_settings (k, v) VALUES ('budgets', '{\"food\":999}')").run();
+      const r4 = (await quietAll(() => call(C, 'POST', '/api/import', { expenses: [], settings: bk.settings }))).j;
+      const budC = JSON.parse(C.db.prepare("SELECT v FROM app_settings WHERE k='budgets'").get().v);
+      (budC.food === 999 && !('invest' in budC) && r4.settings_added === Object.keys(bk.settings || {}).length - 1 && r4.settings_added > 0)
+        ? ok('设定只补不覆盖：库里已有的预算 food=999 不动，其余缺的才补') : bad('设定被旧备份覆盖了', `${JSON.stringify(budC)} · ${JSON.stringify(r4)}`);
+
+      // ⑤ 旧的本机「导出 JSON」（v10.47 以前：DATA，没 hash）还原回同一个库 → 不变两份
+      const D = mkDb(); await quietAll(() => call(D, 'POST', '/api/import', { expenses: BANK }));
+      const DATA = (await quietAll(() => call(D, 'GET', '/api/data'))).j.expenses;
+      const r5 = (await quietAll(() => call(D, 'POST', '/api/import', { expenses: DATA, rules: {}, categories: null }))).j;
+      (!DATA.some((r) => 'hash' in r) && r5.added === 0 && r5.skipped === 5 && rowsOf(D).length === 5)
+        ? ok('旧的本机档（没 hash）还原回同一个库：新增 0 · 跳过 5（以前会整包再进一次，5 笔变 9 笔）') : bad('旧本机档还原回同一个库变两份', `${JSON.stringify(r5)} · 现在 ${rowsOf(D).length} 笔`);
+
+      // ⑥ 旧的本机档还原到空库：同一分钟两张车票还是两张；退款抵扣照样在；再还原一次 0 笔
+      const F = mkDb();
+      const r6 = (await quietAll(() => call(F, 'POST', '/api/import', { expenses: DATA }))).j;
+      const bus = rowsOf(F).filter((r) => r.merchant === 'BUS/MRT');
+      const r6b = (await quietAll(() => call(F, 'POST', '/api/import', { expenses: DATA }))).j;
+      (r6.added === 5 && bus.length === 2 && bus.map((x) => x.hash).join(',') === 'imp:2026-12-05T08:10:00+08:00:1.9:SGD:BUS/MRT,imp:2026-12-05T08:10:00+08:00:1.9:SGD:BUS/MRT#2' && net(F, '2026-12') === 63.8 && r6b.added === 0 && rowsOf(F).length === 5)
+        ? ok('旧本机档还原到空库：同一分钟两张车票还是两张（第二张 hash 加 #2）、净支出 63.80；再还原一次 0 笔') : bad('旧本机档还原到空库不对', `${JSON.stringify(r6)} · bus=${JSON.stringify(bus.map((x) => x.hash))} · net=${net(F, '2026-12')} · again=${JSON.stringify(r6b)}`);
+
+      // ⑦ 汇率：frankfurter 回错误 JSON → 不当真缓存、回 stale；回真的 → 有日期、写缓存；之后连不上 → 回上次真的缓存
+      const G = mkDb(); const rf0 = globalThis.fetch;
+      let fxMode = 'junk';
+      globalThis.fetch = async (u) => {
+        if (!String(u).includes('frankfurter')) return rf0(u);
+        if (fxMode === 'down') throw new Error('network down');
+        const j = fxMode === 'junk' ? { message: 'not found' } : { date: '2026-12-17', rates: { USD: 0.74, MYR: 3.3 } };
+        return new Response(JSON.stringify(j), { status: fxMode === 'junk' ? 404 : 200, headers: { 'Content-Type': 'application/json' } });
+      };
+      let f1, f2, f3, cache1, cache2;
+      try {
+        f1 = (await quietAll(() => call(G, 'GET', '/api/fx'))).j; cache1 = G.db.prepare("SELECT v FROM app_settings WHERE k='fx'").get();
+        fxMode = 'ok'; f2 = (await quietAll(() => call(G, 'GET', '/api/fx'))).j; cache2 = G.db.prepare("SELECT v FROM app_settings WHERE k='fx'").get();
+        G.db.prepare("UPDATE app_settings SET updated_at=datetime('now','-1 day') WHERE k='fx'").run();   // 缓存过期 → 会去拉
+        fxMode = 'down'; f3 = (await quietAll(() => call(G, 'GET', '/api/fx'))).j;
+      } finally { globalThis.fetch = rf0; }
+      (f1 && f1.stale === true && f1.date === null && !cache1 && f2 && f2.date === '2026-12-17' && !f2.stale && Math.abs(f2.rates.MYR - 1 / 3.3) < 1e-9 && cache2 && f3 && f3.date === '2026-12-17')
+        ? ok('汇率：frankfurter 回错 → 回保底值 + stale、不写缓存（以前当真缓存 12 小时）；回真的 → 有日期才缓存；之后连不上 → 回上次真的') : bad('汇率缓存不对', `${JSON.stringify(f1)} · cache1=${!!cache1} · ${JSON.stringify(f2 && f2.date)} · ${JSON.stringify(f3 && f3.date)}`);
+
+      /* v10.48 三个入口检查：update 没 ts → 400（以前 D1 500）；空金额 → 400（以前存成 0）；假日期 → 400 / 当没填 */
+      const V = mkDb();
+      const cnt = () => V.db.prepare('SELECT COUNT(*) n FROM expenses').get().n;
+      const good = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T09:30:00+08:00', amount: 12.5, merchant: 'KOPI', category: 'food' }));
+      const gid = good.j && good.j.id;
+      const badAdds = [];
+      for (const b of [{ amount: '' }, { amount: '   ' }, { amount: null }, { amount: undefined }, { amount: 'abc' }, { ts: 'hello' }, { ts: '2026-13-45T09:00:00+08:00' }, { ts: '' }, { ts: 123 }]) {
+        const r = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T10:00:00+08:00', amount: 3, merchant: 'X', ...b }));
+        if (r.status !== 400) badAdds.push(JSON.stringify(b) + '→' + r.status);
+      }
+      const strAmt = await quietAll(() => call(V, 'POST', '/api/expense', { ts: '2026-12-18T11:00:00+08:00', amount: '4.20', merchant: 'BREAD' }));
+      (good.status === 200 && gid && !badAdds.length && strAmt.status === 200 && cnt() === 2 && V.db.prepare("SELECT amount FROM expenses WHERE merchant='BREAD'").get().amount === 4.2)
+        ? ok('新增：空金额 / 空白 / null / 乱字 / 假日期 ts / 没 ts → 400 不写库；正常的、字串金额 "4.20" 照旧能存') : bad('新增的入口检查不对', `good=${good.status} bad=[${badAdds.join(' ')}] str=${strAmt.status} n=${cnt()}`);
+
+      const upd = (b) => quietAll(() => call(V, 'POST', '/api/update', { id: gid, amount: 15, currency: 'SGD', category: 'food', merchant: 'KOPI', type: 'expense', ts: '2026-12-18T09:30:00+08:00', ...b }));
+      const snap = () => JSON.stringify(V.db.prepare('SELECT ts, amount FROM expenses WHERE id=?').get(gid));
+      const before = snap();
+      const uNoTs = await upd({ ts: undefined }), uBadTs = await upd({ ts: '2026-02-30T09:00:00+08:00' }), uEmpty = await upd({ amount: '' }), uNull = await upd({ amount: null });
+      const unchanged = snap() === before;
+      const uOk = await upd({ amount: 15, ts: '2026-12-17T20:00:00+08:00' });
+      const after = V.db.prepare('SELECT ts, amount FROM expenses WHERE id=?').get(gid);
+      ([uNoTs, uBadTs, uEmpty, uNull].every((r) => r.status === 400) && unchanged && uOk.status === 200 && after.amount === 15 && after.ts === '2026-12-17T20:00:00+08:00')
+        ? ok('修改：没 ts（以前 500）/ 2 月 30 号 / 空金额 / null 金额 → 400、那笔一动不动；正常修改照旧 200 并写进去') : bad('修改的入口检查不对', `${uNoTs.status} ${uBadTs.status} ${uEmpty.status} ${uNull.status} unchanged=${unchanged} ok=${uOk.status} ${JSON.stringify(after)}`);
+
+      const ev = (b) => quietAll(() => call(V, 'POST', '/api/event', { title: '看牙医', ...b }));
+      const e1 = await ev({ day: '2026-13-45' }), e2 = await ev({ day: '2026-02-29' }), e3 = await ev({ day: '2026-12-20', end: '2026-12-32' }), e4 = await ev({ day: '2026-12-20', end: '2026-12-22' });
+      const evs = V.db.prepare('SELECT day, end_day FROM events ORDER BY id').all();
+      (e1.status === 400 && e2.status === 400 && e3.status === 200 && e4.status === 200 && evs.length === 2 && evs[0].end_day == null && evs[1].end_day === '2026-12-22')
+        ? ok('事项：2026-13-45 / 2026-02-29（不是闰年）→ 400 不写；结束日是假日期 → 当没填（就一天）；正常跨天照旧') : bad('事项的日期检查不对', `${e1.status} ${e2.status} ${e3.status} ${e4.status} ${JSON.stringify(evs)}`);
+    } catch (e) { bad('§D1u 整段炸了', String(e && e.stack || e).split('\n').slice(0, 3).join(' | ')); }
+  }
+
   return { name: '§D 铁律&健壮', pass, fail, warn: 0, skipped: false };
 }
 
@@ -3466,6 +3782,39 @@ async function suiteEdit() {
       (g.catLast && g.catLast[0] && g.catLast[1] === -8 && g.catLast[2]) ? ok('分类：只有退款的分类显示 −8.00，排最底、灰字') : bad('负数分类没列出来', JSON.stringify(g.catLast));
       (g.cal9 && g.cal9[0] === '+3' && g.cal9[1] && g.cal10 === '+1.0k' && g.day2.includes('12.00') && !g.day2.includes('当天收入') && g.peek2)
         ? ok('月历 / 日页：只有退款那天显示绿色「+3」；收入不含退款（3/10 只有工资 +1.0k）；3/2 当天 = 16 − 4 = 12') : bad('每天口径不对', `${JSON.stringify(g.cal9)} · ${g.cal10} · ${g.day2} · peek=${g.peek2}`);
+    }
+
+    // 6) v11.63 备份 / 还原 / 汇率（app 这边）：恢复要把事项、收件箱、设定一起送；导出 JSON 拿 worker 的完整备份；保底汇率要讲出来
+    {
+      // ① 汇率：worker 回保底值（stale、没日期）→ 黄字「用保底值」+ 自检不是「正常」；回真的 → 显示日期
+      const RATES = { SGD: 1, USD: 1.35, MYR: 0.3 };
+      let fxBody = { date: null, rates: RATES, stale: true };
+      await pg.route('**/api/fx**', (rt) => rt.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(fxBody) }));
+      const fx1 = await pg.evaluate(async () => { await loadFx(); if (typeof updateHeader === 'function') updateHeader(); return { ok: FXOK, note: (document.getElementById('fxNote') || {}).textContent || '' }; });
+      fxBody = { date: '2026-08-07', rates: RATES };
+      const fx2 = await pg.evaluate(async () => { await loadFx(); if (typeof updateHeader === 'function') updateHeader(); return { ok: FXOK, note: (document.getElementById('fxNote') || {}).textContent || '' }; });
+      await pg.unroute('**/api/fx**');
+      (fx1.ok === false && /保底值/.test(fx1.note) && !/加载中/.test(fx1.note) && fx2.ok === true && fx2.note.includes('2026-08-07'))
+        ? ok('汇率：worker 回保底值（stale）→ 黄字「汇率拿不到，用保底值」，不再永远「加载中…」；回真的 → 显示日期') : bad('保底汇率没讲出来', `${JSON.stringify(fx1)} · ${JSON.stringify(fx2)}`);
+
+      // ② 恢复：apiImport 要把 events / inbox / orules / settings 一起送给 worker
+      let sentImp = null;
+      await pg.route('**/api/import', async (rt) => { sentImp = JSON.parse(rt.request().postData() || '{}'); await rt.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ ok: true, added: 1, skipped: 0, bad: 0, events_added: 1, inbox_added: 1, orules_added: 1, settings_added: 0 }) }); });
+      const BK = { app: 'expenses', version: 4, expenses: [{ ts: '2026-08-01T10:00:00+08:00', amount: 4, type: 'income', offset: 1, merchant: 'Refund', hash: 'ocbcrf:1' }], rules: {}, categories: null,
+        events: [{ day: '2026-08-20', title: '牙医' }], inbox: [{ ts: '2026-08-01T10:00:00+08:00', sender: 'x', subject: 's', kind: 'unparsed', raw: 'r' }],
+        orules: { REFUND: 1 }, settings: { budgets: '{"food":400}' } };
+      const impRes = await pg.evaluate((bk) => apiImport(bk), BK);
+      await pg.unroute('**/api/import');
+      (sentImp && impRes && impRes.events_added === 1 && sentImp.events.length === 1 && sentImp.events[0].title === '牙医' && sentImp.inbox.length === 1 && sentImp.orules.REFUND === 1 && sentImp.settings.budgets === '{"food":400}' && sentImp.expenses[0].offset === 1)
+        ? ok('恢复：apiImport 把事项 / 收件箱 / 商家默认抵扣 / 设定 / offset 全送给 worker（以前只送支出、商家记忆、分类）') : bad('恢复漏送东西', JSON.stringify(sentImp && Object.keys(sentImp)));
+
+      // ③ 导出 JSON：拿 worker 的 /api/backup（带 hash、offset、事项、设定），不是画面上的 DATA
+      await pg.route('**/api/backup**', (rt) => rt.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(BK) }));
+      const [dl] = await Promise.all([pg.waitForEvent('download', { timeout: 5000 }), pg.evaluate(() => downloadBackupLocally())]);
+      const dlTxt = fs.readFileSync(await dl.path(), 'utf8'); const dlJ = JSON.parse(dlTxt);
+      await pg.unroute('**/api/backup**');
+      (dlJ.version === 4 && dlJ.expenses[0].hash === 'ocbcrf:1' && dlJ.expenses[0].offset === 1 && dlJ.events.length === 1 && dlJ.settings && dlJ.orules)
+        ? ok('导出 JSON = worker 的完整备份（带 hash / offset / 事项 / 设定）→ 还原回同一个库不会变两份') : bad('导出 JSON 还是旧的 DATA 版', dlTxt.slice(0, 160));
     }
 
     errs.length ? bad(`过程有 ${errs.length} 条报错`, errs.slice(0, 4).join('\n     ')) : ok('全程 0 报错');

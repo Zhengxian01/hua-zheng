@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.45";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.48";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -367,12 +367,15 @@ async function gcSyncCal(env, calId, win) {
       ).bind(r.day, r.time, r.end, r.etime, r.title, r.note, r.loc, r.url, r.ext_h, old.id).run();
       updated++;
     } else {
-      await env.DB.prepare(
-        `INSERT INTO events (day, time, title, note, end_day, end_time, kind, notify_min,
+      /* v10.46 INSERT OR IGNORE：v10.46 起 cron 跟 app 可能刚好同一刻都在同步同一本日历 →
+         两边都觉得「这笔是新的」。(cal_id, ext_id) 有 UNIQUE 索引，第二个本来会撞 UNIQUE **抛错**、
+         整次同步被记成「同步失败」（资料其实没事）。现在第二个安静跳过，只算真的写进去的。 */
+      const ins = await env.DB.prepare(
+        `INSERT OR IGNORE INTO events (day, time, title, note, end_day, end_time, kind, notify_min,
            src, ext_id, cal_id, url, loc, ext_h)
          VALUES (?, ?, ?, ?, ?, ?, 'event', NULL, 'gcal', ?, ?, ?, ?, ?)`
       ).bind(r.day, r.time, r.title, r.note, r.end, r.etime, r.ext_id, calId, r.url, r.loc, r.ext_h).run();
-      added++;
+      if (!ins.meta || ins.meta.changes !== 0) added++; else same++;
     }
   }
   /* 剩在 have 里的 = Google 那边已经没了（或移出窗口）→ 删掉。同样只删 src='gcal'。 */
@@ -984,9 +987,16 @@ async function gdAccessToken(env) {
 }
 
 /* 把整个库打包成备份 JSON（跟前端「导出 JSON」的格式一模一样，可以互相恢复） */
+/* v10.47 备份里要带的设定（app_settings 的 key）。原样存字串，还原时「只补不覆盖」：D1 里已经有的 key 一个都不动。
+   ⚠️ 以前备份只有 categories → D1 出事的话 CPF（存在 theme_prefs.cpf）、预算、定期账单、付款方式全要手动重设。
+   ⚠️ 故意不放：gdrive（OAuth 钥匙）、push / 标记类（cron 的 *_day / *_month）、fx 缓存、bg 背景图（大）、gcal/ics（重连就回来）。
+   ⚠️ retention（只留一年）也故意不放：删账不可逆，换了新库要你自己再开一次。 */
+const BACKUP_SETTINGS = ["theme_prefs", "budgets", "recurring", "pay_methods", "pay_names", "sub_ignore", "weekly_report"];
+
 async function buildBackup(env) {
+  /* v10.47 修：以前这里**没有 offset** → Drive 还原后每笔「退款抵扣」都变回普通收入，净支出整个虚高。 */
   const ex = await env.DB.prepare(
-    "SELECT id, ts, amount, currency, merchant, card_last4, source, raw, hash, category, sub, COALESCE(type,'expense') AS type FROM expenses ORDER BY ts DESC"
+    "SELECT id, ts, amount, currency, merchant, card_last4, source, raw, hash, category, sub, COALESCE(type,'expense') AS type, COALESCE(offset,0) AS offset FROM expenses ORDER BY ts DESC"
   ).all();
   const rl = await env.DB.prepare("SELECT merchant_key, category, display, sub, is_hint FROM merchant_rules").all();
   const rules = {};
@@ -1033,9 +1043,21 @@ async function buildBackup(env) {
       return o;
     });
   } catch (e) { console.log("backup inbox skip:", e.message); }
+  /* v10.47 商家「默认抵扣」记忆（offset_rules）+ 设定（CPF / 预算 / 定期账单 / 付款方式…）也进备份 */
+  const orules = {};
+  try {
+    const orl = await env.DB.prepare("SELECT merchant_key, offset FROM offset_rules").all();
+    for (const x of (orl.results || [])) if (x.merchant_key) orules[x.merchant_key] = x.offset ? 1 : 0;
+  } catch (e) { console.log("backup orules skip:", e.message); }
+  const settings = {};
+  try {
+    const qs = BACKUP_SETTINGS.map(() => "?").join(",");
+    const sr = await env.DB.prepare(`SELECT k, v FROM app_settings WHERE k IN (${qs})`).bind(...BACKUP_SETTINGS).all();
+    for (const x of (sr.results || [])) if (x.v != null) settings[x.k] = x.v;
+  } catch (e) { console.log("backup settings skip:", e.message); }
   return {
-    app: "expenses", version: 3, exportedAt: new Date().toISOString(), by: "worker-cron",
-    expenses: ex.results || [], rules, categories, events, inbox,
+    app: "expenses", version: 4, exportedAt: new Date().toISOString(), by: "worker",
+    expenses: ex.results || [], rules, categories, events, inbox, orules, settings,
   };
 }
 
@@ -1297,6 +1319,12 @@ export default {
           }
         }
       } catch (e) { console.log("cron cpf interest FAILED:", e.message); }
+
+      /* ⑦ v10.46 Google 日历后台同步：最多 30 分钟一次（见 cronGcal）。
+         ⚠️ 故意排**最后**：它要打 Google、可能慢 → 放最后就算卡住，推送 / 定期账单 / 备份 / 周报都已经跑完了。
+         失败只记 log + 设置页红字，不 throw 出去。 */
+      try { await cronGcal(env, Date.now()); }
+      catch (e) { console.log("cron gcal FAILED:", e.message); }
     })());
   },
 
@@ -1566,8 +1594,8 @@ export default {
       /* ---- 新增一笔（手动记账）---- */
       if (path === "/api/expense" && request.method === "POST") {
         const { ts, amount, currency, merchant, card_last4, source, type, category, sub, raw } = body;
-        const amt = Number(amount);
-        if (!ts) return json({ error: "ts required" }, 400);
+        const amt = toAmt(amount);
+        if (!isTs(ts)) return json({ error: "ts 要以真的日期 YYYY-MM-DD 开头" }, 400);   // v10.48 'hello' / '2026-13-45' 不再写进库
         if (!Number.isFinite(amt)) return json({ error: "amount must be a number" }, 400);
         const kind = type === "income" ? "income" : "expense";
         const off = (kind === "income" && body.offset) ? 1 : 0;   // v10.19 只有收入能抵扣支出；支出恒 0
@@ -1584,8 +1612,9 @@ export default {
       if (path === "/api/update" && request.method === "POST") {
         const { id, amount, currency, category, sub, merchant, type, ts, orig_merchant, isPerson, lockPerson } = body;
         if (!id) return json({ error: "id required" }, 400);
-        const amt = Number(amount);
+        const amt = toAmt(amount);
         if (!Number.isFinite(amt)) return json({ error: "amount must be a number" }, 400);
+        if (!isTs(ts)) return json({ error: "ts 要以真的日期 YYYY-MM-DD 开头" }, 400);   // v10.48 以前没 ts → D1 500
         const kind = type === "income" ? "income" : "expense";
         const off = (kind === "income" && body.offset) ? 1 : 0;   // v10.19 支出恒 0；改成支出时 offset 自动清 0
         const res = await env.DB.prepare(
@@ -1671,7 +1700,7 @@ export default {
 
       if (path === "/api/event" && request.method === "POST") {
         const day = String(body.day || "").slice(0, 10);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ error: "day 格式要 YYYY-MM-DD" }, 400);
+        if (!isDay(day)) return json({ error: "day 格式要 YYYY-MM-DD（而且要是真的日期）" }, 400);   // v10.48 挡掉 2026-13-45
         const title = String(body.title || "").trim();
         if (!title) return json({ error: "标题不能空" }, 400);
         const hm = (v) => (v && /^\d{2}:\d{2}$/.test(String(v)) ? String(v) : null);
@@ -1679,7 +1708,7 @@ export default {
         let etime = hm(body.etime);
         const note = body.note != null && String(body.note).trim() ? String(body.note).trim() : null;
         // v7.5 跨天：end_day 只在「真的比 day 晚」时才存，否则一律 null（= 就一天）
-        let end = /^\d{4}-\d{2}-\d{2}$/.test(String(body.end || "")) ? String(body.end) : null;
+        let end = isDay(body.end) ? String(body.end) : null;   // v10.48 假日期当没填
         if (end && end <= day) end = null;
         // v7.9 全天 = 没有开始时间。没开始时间就不该有结束时间。
         if (!time) etime = null;
@@ -1913,7 +1942,8 @@ export default {
         return json({ ok: true, on: Object.keys(st.cals).length });
       }
 
-      /* 同步。前端在「开 App / 回前台 / 每 5 分钟 / 按按钮」时打这支。 */
+      /* 同步。前端在「开 App / 回前台 / 每 5 分钟 / 按按钮」时打这支。
+         v10.46 起 app 关着时 cron 也会跑同一个 gcSync（最多 30 分钟一次，见 cronGcal）。 */
       if (path === "/api/gcal/sync" && request.method === "POST") {
         try {
           const r = await gcSync(env);
@@ -2018,10 +2048,15 @@ export default {
           const d = await r.json();
           // frankfurter 回的是「1 SGD = x USD」，我们要的是反过来
           const rates = { ...FX_FALLBACK };
+          let real = 0;
           if (d && d.rates) for (const c of FX_WANT) {
-            if (typeof d.rates[c] === "number" && d.rates[c] > 0) rates[c] = 1 / d.rates[c];
+            if (typeof d.rates[c] === "number" && d.rates[c] > 0) { rates[c] = 1 / d.rates[c]; real++; }
           }
-          const out = { date: d && d.date || null, rates };
+          /* v10.47 修：frankfurter 回了错误 JSON（没 rates / 没 date）以前也照样**当真的缓存 12 小时**，
+             而且没任何标记 → 前端以为拿到了，一直显示「汇率加载中…」、自检还说「正常」。
+             现在：一个真汇率都没拿到 → 不写缓存，有旧缓存就还旧的，没有就回保底值 + stale:true。 */
+          if (!real || !(d && d.date)) throw new Error("frankfurter 没回汇率");
+          const out = { date: d.date, rates };
           await putSetting(env, "fx", JSON.stringify(out));
           return json(out);
         } catch (e) {
@@ -2316,8 +2351,15 @@ export default {
         return json({ ok: true, parsed: r.parsed, saved: r.saved, skipped, rows: r.rows, msg });
       }
 
+      /* v10.47 本机「导出 JSON」改拿这份 —— 跟 Drive 月度备份是**同一个 buildBackup**。
+         以前本机导出是前端拿画面上的 DATA 拼的：没有 hash → 还原回同一个库时认不出哪些已经有了，整包再进一次（账变两份）。 */
+      if (path === "/api/backup" && request.method === "GET") {
+        return json(await buildBackup(env));
+      }
+
       /* v2.0 JSON 恢复：POST /api/import { token, expenses:[], rules:{}, categories:{} }
-         只补不覆盖：靠 hash UNIQUE + INSERT OR IGNORE，同一笔再导也不会变两笔。 */
+         只补不覆盖：靠 hash UNIQUE + INSERT OR IGNORE，同一笔再导也不会变两笔。
+         v10.47 另外收 events / inbox / orules / settings（前端以前根本没送 events / inbox）。 */
       if (path === "/api/import" && request.method === "POST") {
         const rows = Array.isArray(body.expenses) ? body.expenses : [];
         if (rows.length > 20000) return json({ error: "too many rows" }, 413);
@@ -2417,7 +2459,29 @@ export default {
             }
           } catch (err) { console.log("import inbox skip:", err.message); }
         }
-        return json({ ok: true, added, skipped, bad, events_added: evAdded, inbox_added: ibAdded });
+        /* v10.47 商家「默认抵扣」记忆 + 设定（CPF / 预算 / 定期账单…）。两个都「只补不覆盖」：
+           D1 里已经有的一个都不动（INSERT OR IGNORE）—— 还原旧备份不会把你现在的 CPF、预算洗回旧的。 */
+        let orAdded = 0, setAdded = 0;
+        if (body.orules && typeof body.orules === "object") {
+          for (const [k, v] of Object.entries(body.orules).slice(0, 5000)) {
+            if (!k) continue;
+            try {
+              const r = await env.DB.prepare("INSERT OR IGNORE INTO offset_rules (merchant_key, offset) VALUES (?, ?)").bind(String(k), v ? 1 : 0).run();
+              if (r.meta && r.meta.changes) orAdded++;
+            } catch (e) { console.log("import orule skip:", e.message); }
+          }
+        }
+        if (body.settings && typeof body.settings === "object") {
+          for (const k of BACKUP_SETTINGS) {
+            const v = body.settings[k];
+            if (typeof v !== "string" || !v) continue;
+            try {
+              const r = await env.DB.prepare("INSERT OR IGNORE INTO app_settings (k, v, updated_at) VALUES (?, ?, datetime('now'))").bind(k, v).run();
+              if (r.meta && r.meta.changes) setAdded++;
+            } catch (e) { console.log("import setting skip:", e.message); }
+          }
+        }
+        return json({ ok: true, added, skipped, bad, events_added: evAdded, inbox_added: ibAdded, orules_added: orAdded, settings_added: setAdded });
       }
 
       /* 存设置：POST /api/settings  { token, prefs:{theme,tp} } */
@@ -2593,6 +2657,7 @@ export default {
 
 /* v10.45 写入 expenses 的唯一一份（/api/import 和 cron 定期账单共用）。
    逐字从 /api/import 搬出来，SQL / 栏位 / 预设值一个都没改：hash UNIQUE + INSERT OR IGNORE → 同一笔再写也只有一笔。
+   v10.47 只改了「没 hash 的行」怎么去重（见下面）；有 hash 的行行为一字不变。
    ⚠️ 只写 expenses —— 商家记忆、分类、事项、收件箱都不在这里。 */
 async function importExpenses(env, rows) {
   let added = 0, skipped = 0, bad = 0;
@@ -2602,14 +2667,46 @@ async function importExpenses(env, rows) {
      (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  /* ═══ v10.47 没 hash 的行（v10.47 以前本机「导出 JSON」的档全部没 hash）═══
+     以前一律用 imp:时间:金额:币种:商家 当 hash，两个坑（实测重现过）：
+       ① 还原回**同一个库**：库里那几笔的 hash 是银行的（ocbc:… / dbs:…），跟 imp:… 永远对不上 → 整包再进一次，账变两份。
+       ② 还原到**空库**：同一分钟、同金额、同商家的两笔（两张车票）指纹一样 → 第二笔被当重复吞掉。
+     现在：先数「库里已经有几笔一模一样的」，档里第 n 笔一样的，库里已经有 ≥ n 笔就跳过；
+           真的要写的，第 2 笔起 hash 加 #n → 两张车票还是两张。
+     第 1 笔的 hash 格式跟以前一字不差 → 以前已经用 imp: 还原进去的，再还原一次照样认得出来。
+     有 hash 的行（银行邮件 / 定期账单 / 新备份）完全不走这段，一句 SQL 都不多打。 */
+  const fp = (ts, amt, cur, m) => `${ts}|${amt}|${cur || "SGD"}|${m || ""}`;
+  let have = null;
+  {
+    let lo = null, hi = null;
+    for (const r of rows) {
+      if (r.hash || !r.ts || !Number.isFinite(Number(r.amount))) continue;
+      const t = String(r.ts);
+      if (lo === null || t < lo) lo = t;
+      if (hi === null || t > hi) hi = t;
+    }
+    if (lo !== null) {
+      have = new Map();
+      const rs = await env.DB.prepare(
+        "SELECT ts, amount, currency, merchant, COUNT(*) AS n FROM expenses WHERE ts >= ? AND ts <= ? GROUP BY ts, amount, currency, merchant"
+      ).bind(lo, hi).all();
+      for (const x of (rs.results || [])) have.set(fp(x.ts, Number(x.amount), x.currency, x.merchant), Number(x.n) || 0);
+    }
+  }
+  const nthOf = new Map();
   const batch = [];
   for (const r of rows) {
     const amt = Number(r.amount);
     if (!r.ts || !Number.isFinite(amt)) { bad++; continue; }
     const kind = r.type === "income" ? "income" : "expense";
-    // 备份里应该带 hash；万一没有（老档），用内容拼一个稳定的指纹，
-    // 这样同一个档反复导入也只会进去一次。
-    const hash = r.hash || `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}`;
+    let hash = r.hash;
+    if (!hash) {
+      const k = fp(r.ts, amt, r.currency, r.merchant);
+      const nth = (nthOf.get(k) || 0) + 1;
+      nthOf.set(k, nth);
+      if (have && (have.get(k) || 0) >= nth) { skipped++; continue; }   // 库里已经有这一笔了
+      hash = `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}` + (nth > 1 ? `#${nth}` : "");
+    }
     batch.push(stmt.bind(
       r.ts, amt, r.currency || "SGD", r.merchant || null, r.card_last4 || null,
       r.source || "manual", r.raw || "", hash, kind, r.category || null, r.sub || null,
@@ -2668,6 +2765,38 @@ async function cronRecurring(env, nowMs) {
   console.log(`cron recurring: ${dayId} 到期 ${rows.length} 笔 → 新增 ${r.added} · 已存在 ${r.skipped} · 坏资料 ${r.bad}`);
   await putSetting(env, "recurring_day", dayId);   // 写入成功才标记；上面任何一步 throw 都不会走到这里
   return { ran: true, dayId, due: rows.length, ...r };
+}
+
+/* ════ v10.46 Google 日历：cron 在后台定时拉（不用开 app）════
+   以前只有 app 在前台时才同步（开 App / 回前台 / 前台每 5 分钟 / 按钮）→ 你在 Google 加了会，
+   app 没开就一直不会进 D1（12/15 下午加的，12/16 早上开 app 才出现）。
+   现在挂在现成的 5 分钟 cron 上，但**最多 30 分钟真的拉一次**：
+   · 距离「上次同步」（不管是 app 还是 cron 做的，看 gcal.last_sync）或「cron 上次试」（gcal_cron_at）不到 30 分钟 → 跳过。
+     → 你开着 app 时 app 已经在同步，cron 不会重复做；app 关着时最慢约 35 分钟（30 + cron 5 分钟一格）。
+   · 先写 gcal_cron_at 再拉 → 失败（refresh_token 过期 / Google 限速 / 网络）也是 30 分钟后才再试，不会每 5 分钟狂打。
+   · 失败处理照旧：gdAccessToken 记 gdrive.last_error、gcSync 记 gcal.last_error → 设置页照样显示红字「同步失败」，
+     你重新连接 Google 后，下一次 cron 自己就好了。
+   · 实际同步就是 app 按的那支 gcSync（同一个函式）：ext_h 没变不写、(cal_id, ext_id) UNIQUE 去重、只碰 src='gcal'。
+   · 没连 Google / 没勾任何日历 → 完全不动（一次 Google 请求都不打、一笔都不写）。
+   回传 {ran, ...} 方便测试。 */
+const GC_CRON_GAP = 30 * 60 * 1000;
+async function cronGcal(env, nowMs) {
+  const gd = await gdState(env);
+  if (!gd.refresh_token) return { ran: false, why: "not_connected" };
+  const st = await gcState(env);
+  const on = Object.keys(st.cals || {}).filter((k) => st.cals[k]);
+  if (!on.length) return { ran: false, why: "no_cals" };
+  const tr = await env.DB.prepare("SELECT v FROM app_settings WHERE k='gcal_cron_at'").first();
+  const lastTry = tr ? Number(tr.v) || 0 : 0;
+  const lastSync = st.last_sync ? Date.parse(st.last_sync) || 0 : 0;
+  const last = Math.max(lastTry, lastSync);
+  /* 留 1 分钟余量：last_sync 是同步「做完」才写的，会比 gcal_cron_at 晚几秒 →
+     不留余量的话，30 分钟后那格会差几秒被挡、拖到 35 分钟。 */
+  if (nowMs - last < GC_CRON_GAP - 60000) return { ran: false, why: "recent", ago: Math.round((nowMs - last) / 60000) };
+  await putSetting(env, "gcal_cron_at", String(nowMs));   // 先标记再拉：失败也等 30 分钟，不每 5 分钟重试
+  const r = await gcSync(env);
+  console.log(`cron gcal: ${on.length} 本日历 → 新增 ${r.added} · 更新 ${r.updated} · 删除 ${r.removed} · 没变 ${r.same}（${r.ms}ms）`);
+  return { ran: true, ...r };
 }
 
 async function putSetting(env, k, v) {
@@ -2917,6 +3046,17 @@ function isDay(v) {
   if (!DAY_RE.test(t)) return false;
   const d = new Date(t + "T00:00:00Z");
   return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t;
+}
+/* v10.48 /api/expense、/api/update 的入口检查。
+   isTs：开头 10 个字必须是真的日期（后面的时间/时区照旧随便，app 发的是 2026-12-18T09:30:00+08:00）。
+   toAmt：Number('') / Number(null) / Number(' ') 都是 0 → 以前空金额会悄悄存成 0；现在一律 NaN 让路由回 400。 */
+function isTs(v) {
+  return typeof v === "string" && isDay(v.slice(0, 10));
+}
+function toAmt(v) {
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v.trim() !== "") return Number(v);
+  return NaN;
 }
 /* 提醒清单：只收 0..20160（14 天）的整数，去重、由远到近排、最多 5 个。
    由远到近 = [1440, 30]（前1天、前30分）→ 存进 notify_min 的是最后那个（最靠近事件的）。 */
