@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.48";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.49";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -1203,6 +1203,11 @@ export default {
       try { await cronRecurring(env, Date.now()); }
       catch (e) { console.log("cron recurring FAILED:", e.message); }
 
+      /* ①c v10.49 收件箱「读不到」放久了自动变已看（不删）：一天一次（inbox_quiet_day 标记）。
+         放在 ④ 每日体检前面 → 体检看到的是安静后的数字。规则见 cronInboxQuiet。 */
+      try { await cronInboxQuiet(env, Date.now()); }
+      catch (e) { console.log("cron inbox quiet FAILED:", e.message); }
+
       /* ② 备份：一个月一次。
          判断法：「这个月做过了没」——做过就跳过，没做过就做。
          ⚠️ 不用「1 号 00 点那一小时」当条件：那样万一 Cloudflare 那一小时漏跑，
@@ -2129,15 +2134,19 @@ export default {
           env.DB.prepare(`SELECT ${cols} FROM inbox WHERE substr(ts,1,7)=? ORDER BY id DESC LIMIT 400`).bind(month),
           env.DB.prepare("SELECT COALESCE(kind,'unparsed') AS k, COUNT(*) AS n FROM inbox WHERE substr(ts,1,7)=? GROUP BY k").bind(month),
           env.DB.prepare("SELECT COUNT(*) AS n FROM inbox WHERE COALESCE(kind,'unparsed')='unparsed' AND status='new'"),
+          /* v10.49 其中「真的有钱没记进去」几封：「全部已看」不碰它们 → 前端按钮只算能清的，这几封另外讲 */
+          env.DB.prepare(`SELECT COUNT(*) AS n FROM inbox WHERE COALESCE(kind,'unparsed')='unparsed' AND status='new' AND ${INBOX_MONEY_LOST_SQL}`),
         ]);
         const rs = _b[0];
         const counts = { parsed: 0, unparsed: 0 };
         ((_b[1] && _b[1].results) || []).forEach(x => { counts[x.k] = x.n; });
         const badgeN = (_b[2] && _b[2].results && _b[2].results[0] && _b[2].results[0].n) || 0;
+        const lostN = (_b[3] && _b[3].results && _b[3].results[0] && _b[3].results[0].n) || 0;
 
         return json({
           items: rs.results || [], months, month, kind, counts,
           badge: badgeN,
+          lost: lostN,           // v10.49 角标里有几封是「真的没记进去的账」
           keep_months: _keepN,   // v10.5：报真实窗口（保留开=约一年、没开=3），前端提示文字才准
         });
       }
@@ -2150,6 +2159,15 @@ export default {
            ⚠️ 只删 unparsed —— parsed（已记录）碰都不碰。而且遵守 v10.4「删邮件不动明细」铁律：
               unparsed 本来就没有对应的 expenses 真账（就是因为读不懂才没记），所以删它零风险，一笔账都不会少。
            用 COALESCE(kind,'unparsed')='unparsed' 跟角标那条 SELECT 同尺（旧的 NULL kind 也算 unparsed）。 */
+        /* v10.49 「全部已看」：所有月份的「读不到」一次标成已看（只改 status，**不删**，可以照样点开记一笔）。
+           真的有钱没记进去的那几封（INBOX_MONEY_LOST_SQL）不碰 → 回 kept 告诉前端还剩几封要你亲自看。 */
+        if (action === "seen-all") {
+          const r = await env.DB.prepare(
+            `UPDATE inbox SET status='done' WHERE COALESCE(kind,'unparsed')='unparsed' AND status='new' AND NOT ${INBOX_MONEY_LOST_SQL}`).run();
+          const k = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM inbox WHERE COALESCE(kind,'unparsed')='unparsed' AND status='new'").first();
+          return json({ ok: true, marked: (r.meta && r.meta.changes) || 0, kept: (k && k.n) || 0 });
+        }
         if (action === "clear-unparsed") {
           const m = String(body.month || "");
           if (!/^\d{4}-\d{2}$/.test(m)) return json({ error: "month required (YYYY-MM)" }, 400);
@@ -2765,6 +2783,39 @@ async function cronRecurring(env, nowMs) {
   console.log(`cron recurring: ${dayId} 到期 ${rows.length} 笔 → 新增 ${r.added} · 已存在 ${r.skipped} · 坏资料 ${r.bad}`);
   await putSetting(env, "recurring_day", dayId);   // 写入成功才标记；上面任何一步 throw 都不会走到这里
   return { ran: true, dayId, due: rows.length, ...r };
+}
+
+/* ════ v10.49 收件箱「读不到」不再永远催你 ════
+   以前：读不懂的信 status='new'，**永远**不会自己变已看 → 数据保留开着就留 13 个月，
+   系统自检和红角标一直黄，只能一个月一个月去删。现在分三档（只改 status，**一封都不删**，邮件还在「读不到」里、照样进备份）：
+     · 正文里找不到金额（对账单 / OTP / 通知）          → 7 天后自动已看
+     · 猜得出金额（可能是真消费，只是格式没认出来）      → 30 天后自动已看（给你一个月看到它）
+     · 真的有钱没记进去（「存不进去」/「收信时程序出错」）→ **永远不自动**，一定要你自己处理
+   旧邮件没有 summary（v10.13 以前）→ 当「猜得出金额」那档，宁可多等。
+   ts 存的是 SGT ISO 字串（sgIso），跟同格式的 cutoff 做字串比较是对的。 */
+const INBOX_QUIET_NOAMT_DAYS = 7;
+const INBOX_QUIET_AMT_DAYS = 30;
+/* 「真的有钱没记进去」的那几封：自动安静和「全部已看」都**不碰**。两处共用同一句 SQL。 */
+const INBOX_MONEY_LOST_SQL = "(COALESCE(summary,'') LIKE '%存不进去%' OR COALESCE(summary,'') LIKE '%收信时程序出错%')";
+function sgIsoAt(ms) { return new Date(ms + 8 * 3600 * 1000).toISOString().replace("Z", "+08:00"); }
+async function inboxQuiet(env, nowMs) {
+  const cut7 = sgIsoAt(nowMs - INBOX_QUIET_NOAMT_DAYS * 86400000);
+  const cut30 = sgIsoAt(nowMs - INBOX_QUIET_AMT_DAYS * 86400000);
+  const r = await env.DB.prepare(
+    `UPDATE inbox SET status='done'
+       WHERE COALESCE(kind,'unparsed')='unparsed' AND status='new' AND NOT ${INBOX_MONEY_LOST_SQL}
+         AND (ts < ? OR (ts < ? AND COALESCE(summary,'') LIKE '%找不到金额%'))`
+  ).bind(cut30, cut7).run();
+  return (r.meta && r.meta.changes) || 0;
+}
+async function cronInboxQuiet(env, nowMs) {
+  const dayId = new Date(nowMs + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const done = await env.DB.prepare("SELECT v FROM app_settings WHERE k='inbox_quiet_day'").first();
+  if (done && done.v === dayId) return { ran: false, dayId };
+  const n = await inboxQuiet(env, nowMs);
+  if (n) console.log(`cron inbox quiet: ${dayId} 自动标已看 ${n} 封`);
+  await putSetting(env, "inbox_quiet_day", dayId);
+  return { ran: true, dayId, quieted: n };
 }
 
 /* ════ v10.46 Google 日历：cron 在后台定时拉（不用开 app）════
