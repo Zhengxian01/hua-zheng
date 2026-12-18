@@ -6407,11 +6407,29 @@ async function apiSaveCats(cats){
     body:JSON.stringify({token:CONFIG.TOKEN,cats})});return r.ok;}catch(e){return false;}
 }
 /* v2.0：JSON 恢复（worker 端靠 hash 去重，重复的自动跳过） */
+/* v11.63 修：以前只送 expenses / rules / categories —— 备份里的 events（事项）、inbox（收件箱）
+   worker 明明会还原，这里却从来没送过去 → Drive / 文件恢复后事项和收件箱都是空的。
+   现在备份里有什么就送什么；orules（商家默认抵扣）和 settings（CPF / 预算 / 定期账单…）worker 端「只补不覆盖」。 */
 async function apiImport(backup){
   if(!LIVE)return null;
   try{const r=await fetch(`${CONFIG.WORKER_URL}/api/import`,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({token:CONFIG.TOKEN,expenses:backup.expenses||[],rules:backup.rules||{},categories:backup.categories||null})});
+    body:JSON.stringify({token:CONFIG.TOKEN,expenses:backup.expenses||[],rules:backup.rules||{},categories:backup.categories||null,
+      events:Array.isArray(backup.events)?backup.events:[],inbox:Array.isArray(backup.inbox)?backup.inbox:[],
+      orules:(backup.orules&&typeof backup.orules==='object')?backup.orules:null,
+      settings:(backup.settings&&typeof backup.settings==='object')?backup.settings:null})});
     return r.ok?await r.json():null;}catch(e){return null;}
+}
+/* v11.63 恢复完的收尾（Drive / 文件两条路共用）：事项重拉；设定有补进去就整页重开 ——
+   不重开的话，记忆体里还是没设定前的预设值（例如空的 CPF），你一改主题就会把刚还原的 CPF 整块盖掉
+   （worker 存 prefs 是整块替换，见 curPrefs）。 */
+async function afterRestore(res){
+  const ex=[];
+  if(res.events_added)ex.push(`事项 ${res.events_added}`);
+  if(res.inbox_added)ex.push(`邮件 ${res.inbox_added}`);
+  if(res.settings_added)ex.push(`设定 ${res.settings_added} 项`);
+  toast(`恢复完成：新增 ${res.added} 笔，跳过 ${res.skipped} 笔重复${ex.length?' · '+ex.join(' · '):''}`);
+  if(res.events_added&&typeof loadEvents==='function')loadEvents();
+  if(res.settings_added)setTimeout(()=>location.reload(),1800);
 }
 
 function tpCur(){if(!TP[THEME])THEME='dark';return TP[THEME]||TH_DEF.dark;}
@@ -6846,8 +6864,14 @@ document.getElementById('cmDel').onclick=async()=>{
 /* ============ v2.0 JSON 备份 / 恢复 ============ */
 /* v5.3：导出 = 覆盖 Drive 上「expense json」资料夹里那一份（不是下载到手机）。
    Drive 没连的话才退回本地下载，免得完全没得备份。 */
-function downloadBackupLocally(){
-  const backup={
+/* v11.63 改成跟 Drive 月度备份**同一份**（worker 的 /api/backup = buildBackup）：
+   带 hash（还原回同一个库不会变两份）、退款抵扣 offset、事项、收件箱、商家默认抵扣、CPF / 预算 / 定期账单等设定。
+   以前是拿画面上的 DATA 拼：没 hash、没事项、没设定。worker 连不上才退回旧做法（DATA 版，worker 端还原也认得）。 */
+async function downloadBackupLocally(){
+  let backup=null;
+  try{const r=await fetch(`${CONFIG.WORKER_URL}/api/backup?token=${encodeURIComponent(CONFIG.TOKEN)}`);
+    if(r.ok){const j=await r.json();if(j&&Array.isArray(j.expenses))backup=j;}}catch(e){}
+  if(!backup)backup={
     app:'expenses', version:2, exportedAt:new Date().toISOString(),
     expenses:DATA, rules:RULES, categories:{expense:CAT,income:INC}
   };
@@ -6857,7 +6881,7 @@ function downloadBackupLocally(){
   a.download='花费备份_'+new Date().toISOString().slice(0,10)+'.json';
   document.body.appendChild(a);a.click();
   setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
-  toast(`已下载 ${DATA.length} 笔到手机`);
+  toast(`已下载 ${backup.expenses.length} 笔到手机${backup.version>=4?'（含事项 / 设定）':''}`);
 }
 async function backupToDrive(){
   const r=await fetch(`${CONFIG.WORKER_URL}/api/gdrive/backup`,{method:'POST',
@@ -6894,7 +6918,7 @@ document.getElementById('jsonFile').onchange=function(ev){
     if(b.categories)applyCats(b.categories);
     await load();
     cpRender();
-    toast(`恢复完成：新增 ${res.added} 笔，跳过 ${res.skipped} 笔重复`);
+    await afterRestore(res);
   };
   fr.onerror=()=>toast('读不到这个档','err');
   fr.readAsText(file);
@@ -6912,7 +6936,9 @@ async function loadFx(){
     /* ⚠️ v9.94：网络回来的优先，但 TWD/VND 这种 frankfurter 根本没有的币，
        要让 FX_DEF 的保底值留下来 —— 所以是 FX_DEF 打底、j.rates 覆盖，顺序不能反。
        同时把 FX_MISS 清空重算：汇率换了一批，之前标成「没汇率」的可能已经有了。 */
-    if(j&&j.rates){FX={...FX_DEF,...j.rates};FXDATE=j.date||null;FXOK=true;FX_MISS.clear();}else FXOK=false;
+    /* v11.63 修：worker 拉不到实时汇率时回的是保底值（stale:true、date:null）。以前照样当成「拿到了」→
+       FXOK=true 但没日期 → 首页永远「汇率加载中…」、自检还说「正常」。现在没日期 / stale 一律算「拿不到，用保底值」（黄字）。 */
+    if(j&&j.rates){FX={...FX_DEF,...j.rates};FXDATE=j.date||null;FXOK=!!j.date&&!j.stale;FX_MISS.clear();}else FXOK=false;
   }catch(e){FXOK=false;/* 拉不到就用保底汇率，不影响 app 用 —— 但要在画面上讲出来 */}
   if(typeof updateHeader==='function')updateHeader();
 }
@@ -10176,7 +10202,7 @@ document.getElementById('gdActs').addEventListener('click',async e=>{
       if(!res){toast('恢复失败（连不上 Worker）','err');b.disabled=false;return;}
       if(j.backup.categories)applyCats(j.backup.categories);
       await load();cpRender();
-      toast(`恢复完成：新增 ${res.added} 笔，跳过 ${res.skipped} 笔重复`);
+      await afterRestore(res);
     }catch(err){toast('恢复失败：'+err.message,'err');}
     b.disabled=false;await gdRender();return;
   }

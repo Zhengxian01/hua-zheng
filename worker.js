@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.46";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.47";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -987,9 +987,16 @@ async function gdAccessToken(env) {
 }
 
 /* 把整个库打包成备份 JSON（跟前端「导出 JSON」的格式一模一样，可以互相恢复） */
+/* v10.47 备份里要带的设定（app_settings 的 key）。原样存字串，还原时「只补不覆盖」：D1 里已经有的 key 一个都不动。
+   ⚠️ 以前备份只有 categories → D1 出事的话 CPF（存在 theme_prefs.cpf）、预算、定期账单、付款方式全要手动重设。
+   ⚠️ 故意不放：gdrive（OAuth 钥匙）、push / 标记类（cron 的 *_day / *_month）、fx 缓存、bg 背景图（大）、gcal/ics（重连就回来）。
+   ⚠️ retention（只留一年）也故意不放：删账不可逆，换了新库要你自己再开一次。 */
+const BACKUP_SETTINGS = ["theme_prefs", "budgets", "recurring", "pay_methods", "pay_names", "sub_ignore", "weekly_report"];
+
 async function buildBackup(env) {
+  /* v10.47 修：以前这里**没有 offset** → Drive 还原后每笔「退款抵扣」都变回普通收入，净支出整个虚高。 */
   const ex = await env.DB.prepare(
-    "SELECT id, ts, amount, currency, merchant, card_last4, source, raw, hash, category, sub, COALESCE(type,'expense') AS type FROM expenses ORDER BY ts DESC"
+    "SELECT id, ts, amount, currency, merchant, card_last4, source, raw, hash, category, sub, COALESCE(type,'expense') AS type, COALESCE(offset,0) AS offset FROM expenses ORDER BY ts DESC"
   ).all();
   const rl = await env.DB.prepare("SELECT merchant_key, category, display, sub, is_hint FROM merchant_rules").all();
   const rules = {};
@@ -1036,9 +1043,21 @@ async function buildBackup(env) {
       return o;
     });
   } catch (e) { console.log("backup inbox skip:", e.message); }
+  /* v10.47 商家「默认抵扣」记忆（offset_rules）+ 设定（CPF / 预算 / 定期账单 / 付款方式…）也进备份 */
+  const orules = {};
+  try {
+    const orl = await env.DB.prepare("SELECT merchant_key, offset FROM offset_rules").all();
+    for (const x of (orl.results || [])) if (x.merchant_key) orules[x.merchant_key] = x.offset ? 1 : 0;
+  } catch (e) { console.log("backup orules skip:", e.message); }
+  const settings = {};
+  try {
+    const qs = BACKUP_SETTINGS.map(() => "?").join(",");
+    const sr = await env.DB.prepare(`SELECT k, v FROM app_settings WHERE k IN (${qs})`).bind(...BACKUP_SETTINGS).all();
+    for (const x of (sr.results || [])) if (x.v != null) settings[x.k] = x.v;
+  } catch (e) { console.log("backup settings skip:", e.message); }
   return {
-    app: "expenses", version: 3, exportedAt: new Date().toISOString(), by: "worker-cron",
-    expenses: ex.results || [], rules, categories, events, inbox,
+    app: "expenses", version: 4, exportedAt: new Date().toISOString(), by: "worker",
+    expenses: ex.results || [], rules, categories, events, inbox, orules, settings,
   };
 }
 
@@ -2028,10 +2047,15 @@ export default {
           const d = await r.json();
           // frankfurter 回的是「1 SGD = x USD」，我们要的是反过来
           const rates = { ...FX_FALLBACK };
+          let real = 0;
           if (d && d.rates) for (const c of FX_WANT) {
-            if (typeof d.rates[c] === "number" && d.rates[c] > 0) rates[c] = 1 / d.rates[c];
+            if (typeof d.rates[c] === "number" && d.rates[c] > 0) { rates[c] = 1 / d.rates[c]; real++; }
           }
-          const out = { date: d && d.date || null, rates };
+          /* v10.47 修：frankfurter 回了错误 JSON（没 rates / 没 date）以前也照样**当真的缓存 12 小时**，
+             而且没任何标记 → 前端以为拿到了，一直显示「汇率加载中…」、自检还说「正常」。
+             现在：一个真汇率都没拿到 → 不写缓存，有旧缓存就还旧的，没有就回保底值 + stale:true。 */
+          if (!real || !(d && d.date)) throw new Error("frankfurter 没回汇率");
+          const out = { date: d.date, rates };
           await putSetting(env, "fx", JSON.stringify(out));
           return json(out);
         } catch (e) {
@@ -2326,8 +2350,15 @@ export default {
         return json({ ok: true, parsed: r.parsed, saved: r.saved, skipped, rows: r.rows, msg });
       }
 
+      /* v10.47 本机「导出 JSON」改拿这份 —— 跟 Drive 月度备份是**同一个 buildBackup**。
+         以前本机导出是前端拿画面上的 DATA 拼的：没有 hash → 还原回同一个库时认不出哪些已经有了，整包再进一次（账变两份）。 */
+      if (path === "/api/backup" && request.method === "GET") {
+        return json(await buildBackup(env));
+      }
+
       /* v2.0 JSON 恢复：POST /api/import { token, expenses:[], rules:{}, categories:{} }
-         只补不覆盖：靠 hash UNIQUE + INSERT OR IGNORE，同一笔再导也不会变两笔。 */
+         只补不覆盖：靠 hash UNIQUE + INSERT OR IGNORE，同一笔再导也不会变两笔。
+         v10.47 另外收 events / inbox / orules / settings（前端以前根本没送 events / inbox）。 */
       if (path === "/api/import" && request.method === "POST") {
         const rows = Array.isArray(body.expenses) ? body.expenses : [];
         if (rows.length > 20000) return json({ error: "too many rows" }, 413);
@@ -2427,7 +2458,29 @@ export default {
             }
           } catch (err) { console.log("import inbox skip:", err.message); }
         }
-        return json({ ok: true, added, skipped, bad, events_added: evAdded, inbox_added: ibAdded });
+        /* v10.47 商家「默认抵扣」记忆 + 设定（CPF / 预算 / 定期账单…）。两个都「只补不覆盖」：
+           D1 里已经有的一个都不动（INSERT OR IGNORE）—— 还原旧备份不会把你现在的 CPF、预算洗回旧的。 */
+        let orAdded = 0, setAdded = 0;
+        if (body.orules && typeof body.orules === "object") {
+          for (const [k, v] of Object.entries(body.orules).slice(0, 5000)) {
+            if (!k) continue;
+            try {
+              const r = await env.DB.prepare("INSERT OR IGNORE INTO offset_rules (merchant_key, offset) VALUES (?, ?)").bind(String(k), v ? 1 : 0).run();
+              if (r.meta && r.meta.changes) orAdded++;
+            } catch (e) { console.log("import orule skip:", e.message); }
+          }
+        }
+        if (body.settings && typeof body.settings === "object") {
+          for (const k of BACKUP_SETTINGS) {
+            const v = body.settings[k];
+            if (typeof v !== "string" || !v) continue;
+            try {
+              const r = await env.DB.prepare("INSERT OR IGNORE INTO app_settings (k, v, updated_at) VALUES (?, ?, datetime('now'))").bind(k, v).run();
+              if (r.meta && r.meta.changes) setAdded++;
+            } catch (e) { console.log("import setting skip:", e.message); }
+          }
+        }
+        return json({ ok: true, added, skipped, bad, events_added: evAdded, inbox_added: ibAdded, orules_added: orAdded, settings_added: setAdded });
       }
 
       /* 存设置：POST /api/settings  { token, prefs:{theme,tp} } */
@@ -2603,6 +2656,7 @@ export default {
 
 /* v10.45 写入 expenses 的唯一一份（/api/import 和 cron 定期账单共用）。
    逐字从 /api/import 搬出来，SQL / 栏位 / 预设值一个都没改：hash UNIQUE + INSERT OR IGNORE → 同一笔再写也只有一笔。
+   v10.47 只改了「没 hash 的行」怎么去重（见下面）；有 hash 的行行为一字不变。
    ⚠️ 只写 expenses —— 商家记忆、分类、事项、收件箱都不在这里。 */
 async function importExpenses(env, rows) {
   let added = 0, skipped = 0, bad = 0;
@@ -2612,14 +2666,46 @@ async function importExpenses(env, rows) {
      (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  /* ═══ v10.47 没 hash 的行（v10.47 以前本机「导出 JSON」的档全部没 hash）═══
+     以前一律用 imp:时间:金额:币种:商家 当 hash，两个坑（实测重现过）：
+       ① 还原回**同一个库**：库里那几笔的 hash 是银行的（ocbc:… / dbs:…），跟 imp:… 永远对不上 → 整包再进一次，账变两份。
+       ② 还原到**空库**：同一分钟、同金额、同商家的两笔（两张车票）指纹一样 → 第二笔被当重复吞掉。
+     现在：先数「库里已经有几笔一模一样的」，档里第 n 笔一样的，库里已经有 ≥ n 笔就跳过；
+           真的要写的，第 2 笔起 hash 加 #n → 两张车票还是两张。
+     第 1 笔的 hash 格式跟以前一字不差 → 以前已经用 imp: 还原进去的，再还原一次照样认得出来。
+     有 hash 的行（银行邮件 / 定期账单 / 新备份）完全不走这段，一句 SQL 都不多打。 */
+  const fp = (ts, amt, cur, m) => `${ts}|${amt}|${cur || "SGD"}|${m || ""}`;
+  let have = null;
+  {
+    let lo = null, hi = null;
+    for (const r of rows) {
+      if (r.hash || !r.ts || !Number.isFinite(Number(r.amount))) continue;
+      const t = String(r.ts);
+      if (lo === null || t < lo) lo = t;
+      if (hi === null || t > hi) hi = t;
+    }
+    if (lo !== null) {
+      have = new Map();
+      const rs = await env.DB.prepare(
+        "SELECT ts, amount, currency, merchant, COUNT(*) AS n FROM expenses WHERE ts >= ? AND ts <= ? GROUP BY ts, amount, currency, merchant"
+      ).bind(lo, hi).all();
+      for (const x of (rs.results || [])) have.set(fp(x.ts, Number(x.amount), x.currency, x.merchant), Number(x.n) || 0);
+    }
+  }
+  const nthOf = new Map();
   const batch = [];
   for (const r of rows) {
     const amt = Number(r.amount);
     if (!r.ts || !Number.isFinite(amt)) { bad++; continue; }
     const kind = r.type === "income" ? "income" : "expense";
-    // 备份里应该带 hash；万一没有（老档），用内容拼一个稳定的指纹，
-    // 这样同一个档反复导入也只会进去一次。
-    const hash = r.hash || `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}`;
+    let hash = r.hash;
+    if (!hash) {
+      const k = fp(r.ts, amt, r.currency, r.merchant);
+      const nth = (nthOf.get(k) || 0) + 1;
+      nthOf.set(k, nth);
+      if (have && (have.get(k) || 0) >= nth) { skipped++; continue; }   // 库里已经有这一笔了
+      hash = `imp:${r.ts}:${amt}:${r.currency || "SGD"}:${r.merchant || ""}` + (nth > 1 ? `#${nth}` : "");
+    }
     batch.push(stmt.bind(
       r.ts, amt, r.currency || "SGD", r.merchant || null, r.card_last4 || null,
       r.source || "manual", r.raw || "", hash, kind, r.category || null, r.sub || null,
