@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.49";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.50";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -182,6 +182,11 @@ const MIGRATIONS = [
      offset INTEGER NOT NULL DEFAULT 0,
      updated_at TEXT DEFAULT (datetime('now'))
    )`,
+  /* ════ v10.50 收件箱记下邮件的 Message-ID（mid）════
+     用途：Gmail 直读（cronGmail）拿到一封信之前先查「这封是不是已经从转发那条路进来过了」→ 进过就跳过，
+     收件箱不会一封出现两次。纯加法迁移，旧资料 mid=NULL 不影响任何东西。 */
+  `ALTER TABLE inbox ADD COLUMN mid TEXT`,
+  `CREATE INDEX IF NOT EXISTS idx_inbox_mid ON inbox(mid)`,
 ];
 const SCHEMA_VERSION = MIGRATIONS.length;
 
@@ -937,6 +942,10 @@ const GD_SCOPE = "https://www.googleapis.com/auth/drive.file";   // 只能碰自
       两个 scope 一起要 → 一个 refresh_token 通吃。旧的（只授权过 Drive 的）refresh_token
       **不含** calendar 权限 → 呼叫会 403 → 前端要提示「重新授权一次」。 */
 const GC_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+/* v10.50 Gmail：**只读**（gmail.readonly）。worker 只拿来读 OCBC 那几个寄件人的信（GM_SENDERS），
+   不寄信、不删信、不改标签。跟 Drive / Calendar 共用同一个 refresh_token —— 旧的 token 没有这个权限
+   → Gmail 回 403 → 自检显示「要重新连 Google 一次」。 */
+const GM_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 const GD_FILENAME = "花费备份.json";
 const GD_FOLDER = "expense json";     // 备份就放这个资料夹里，永远只有一份档
 
@@ -1208,6 +1217,11 @@ export default {
       try { await cronInboxQuiet(env, Date.now()); }
       catch (e) { console.log("cron inbox quiet FAILED:", e.message); }
 
+      /* ①d v10.50 Gmail 直读：OCBC 户口的信被 Cloudflare 以 DMARC 拒收（转发进不来）→ worker 自己去 Gmail 拿。
+         最多 10 分钟真的看一次（失败 60 分钟）；没连 Google 完全不动。规则见 cronGmail。 */
+      try { await cronGmail(env, Date.now()); }
+      catch (e) { console.log("cron gmail FAILED:", e.message); }
+
       /* ② 备份：一个月一次。
          判断法：「这个月做过了没」——做过就跳过，没做过就做。
          ⚠️ 不用「1 号 00 点那一小时」当条件：那样万一 Cloudflare 那一小时漏跑，
@@ -1334,163 +1348,17 @@ export default {
   },
 
   /* ---------------- 邮件入口 ---------------- */
+  /* v10.50：收信的整条流程搬进 ingestMail()（一个字没改，只是改成从参数拿 原文/寄件人/标题），
+     这样 Gmail 直读（cronGmail）跟转发进来的信走的是**同一条**解析 → 记账 → 收件箱的路。 */
   async email(message, env, ctx) {
-    /* ═══ v10.13 最外层保险（这一整支以前**完全没有 try/catch**）═══
-       Cloudflare Email Worker 的规矩：`email()` 一旦抛出未捕捉的错误，这封信就会被**拒收**，
-       寄件人（＝你的 Gmail 自动转发）收到一封「Message blocked」退信 —— 而账这边什么都没有。
-       以前只要 ensureSchema / D1 / 任何一支 parser 抛错，就是这个下场。
-       现在：出错先尽最大努力把这封信塞进收件箱「读不到」，你至少看得见、还能按「重新识别」；
-       连塞都塞不进去（D1 整个挂了）才把错误抛回去 —— 那时候退信反而是对的，
-       因为静默吞掉才是最糟的（地基那条：绝不静默丢账）。 */
-    let rawFull = "", from = "", subject = "", text = "";
-    try {
-    await ensureSchema(env);
-    rawFull = await streamToText(message.raw);
-    from = (message.from || "").toLowerCase();
-    /* ⚠️⚠️ v10.12 这三行是这一轮的核心（下面整条分流链一个字都没动，只是喂进去的东西换了）：
-       以前喂的是**整封 MIME 原文**（信头 + 可能是 base64 的正文）——
-         · 信头排在正文前面 → 松正则先咬到信头（参考号抓成 "erences"，全部互撞 → 假重复）
-         · 正文是 base64 时根本读不出金额 → 掉进「读不到」，还把信头当原文给你看（乱码）
-       现在喂的是抽出来的可读正文；抽不动就原样退回原文，所以**绝不会比以前差**。
-       标题单独接在前面：像「PayNow transfer made」这种关键词常常只在标题里，
-       而标题没有数字/日期，不会污染金额、日期、参考号那几条正则。 */
-    subject = decodeMimeWords((message.headers && message.headers.get("subject")) || "");
-    text = mailText(rawFull);
-    const raw = (subject ? subject + "\n" : "") + text;
-    let rows = [];
-    /* v10.10 NETS QR 放**第一位**：这封信正文里有 "OCBC"、页尾还可能有 "PayNow"，
-       排在后面会被那两条分支先抢走（v9.93 踩过一模一样的坑：页尾一句 top up with PayNow
-       就把整封卡消费信劫进 PayNow 分支）。isNetsQR 要求两个 NETS 专属字串同时出现，
-       够窄，抢不到别人的信；放第一位则保证没人抢得走它。 */
-    /* ⚠️⚠️ v10.13 这条链以前也是一串 `else if` = **认领即独占**，跟 parseRaw v10.13 修的是同一个病。
-       实测（照片二那封 NETS 通知，表格排版把冒号放在值那一行）：`isNetsQR` 认领 → `parseNETS` 抓不到
-       → 回 [] → **直接判死进「读不到」**，后面的 PayNow / OCBC 一支都没机会试。
-       现在改成「门开了就试，抓不到就继续往下试」。顺序一个字没动，只会多认出账。
-       ⚠️ 这条链**刻意不含**三支截图 parser（parsePayLahShot / parseTnGShot / parseMaybankShot）——
-       parsePayLahShot 抓商家是 `You paid (.+)`，邮件里 "You paid" 常常自己一行 → 商家变空 →
-       退回通用名，比 parseDBS 读 `To :` 差。截图那三支只在 parseRaw 那条链上。 */
-    const chain = [
-      [() => /DBS|digibank|POSB/i.test(raw) && /received\s+[A-Z]{3}\s*[\d,]+\.\d{2}\s+via\s+PayNow/i.test(raw), () => parseDBSPayNowIn(raw)],
-      [() => isNetsQR(raw), () => parseNETS(raw)],
-      [() => isPayNowTransfer(raw), () => parsePayNow(raw)],
-      [() => /MariBank/i.test(raw) && (/received\s+a\s+refund/i.test(raw) || /Refunded\s*Amount/i.test(raw)), () => parseMariBankRefund(raw)],
-      [() => /MariBank/i.test(raw) || from.includes("maribank"), () => parseMariBank(raw)],
-      [() => /PayLah/i.test(raw) && /refund\s+transaction/i.test(raw), () => parsePayLahRefund(raw)],
-      [() => raw.includes("PayLah") || from.includes("dbs"), () => parseDBS(raw)],
-      [() => raw.includes("OCBC") && /deposit\s+(?:was\s+made|in\s+your\s+account)/i.test(raw), () => parseOCBCRefund(raw)],
-      [() => raw.includes("OCBC") && /withdrawal\s+made|withdrawn\s+from\s+your\s+account/i.test(raw), () => parseOCBCWithdrawal(raw)],
-      [() => raw.includes("OCBC") || from.includes("ocbc"), () => parseOCBC(raw)],
-    ];
-    for (const [hit, run] of chain) {
-      let ok = false;
-      try { ok = !!hit(); } catch (e) { ok = false; }
-      if (!ok) continue;
-      let r = [];
-      try { r = /** @type {any} */ (run() || []); } catch (e) { console.log("parser threw:", e && e.message); r = []; }
-      if (r.length) { rows = r; break; }
-    }
-    rows = dedupeRows(rows);   // v10.13 同封信内指纹重复的（plain + html 两份）先收干净，见 dedupeRows
-
-    /* v6.0：**每一封**转发进来的邮件都存进 inbox（不再只存解析失败的）。
-       你转的不只是消费提醒 —— 还有对账单、通知之类。现在全部都有记录，
-       app 里分两个 tab：「已记录」= 读懂并且记了账的；「读不到」= 我没看懂的。 */
-    const logMail = async (kind, summary, hashes) => {
-      try {
-        await env.DB.prepare(
-          "INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary, hashes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        /* v10.12 存的是**可读正文**（mailText），不再是整封 MIME。
-           收件箱那个原文框以前给你看的是 Received / ARC-Seal 那堆信头 —— 没有任何用处。
-           而且现在「你看到的」＝「parser 读到的」，下次再出事，你截的图就是我要查的东西。
-           8000 字上限不动：正文比原文短很多，装得下的真内容反而变多了。 */
-        ).bind(sgIso(), from, subject, text.slice(0, 8000),
-               kind === "parsed" ? "done" : "new", kind, summary || null, hashes || null).run();
-      } catch (e) { console.log("inbox insert failed:", e.message); }
-      await purgeInbox(env);          // 顺手清掉 3 个月前的
-    };
-
-    // 一封都没解析出来
-    if (!rows.length) {
-      /* v11.05 挡转发回圈的垃圾：**解析不出交易（rows 已空）＋ 又是确定的退信** → 直接丢掉，不进 inbox。
-         回圈时会产生一堆 mailer-daemon 退信 / delivery-status，全是垃圾，会灌爆「读不到」。
-         ⚠️⚠️ 双保险，为什么绝不会误伤真账：真银行信**一定解析得出金额** → rows 非空 → 根本走不到这个分支；
-              就算哪天有封真信没解析出来，它也**绝不会是** mailer-daemon 发的退信 / delivery-status 封装，
-              → isBounce=false → 照旧进「读不到」让你看。所以「真金白银的信一封都不会被丢」。 */
-      if (isBounce(from, rawFull)) {
-        console.log("bounce/DSN dropped (not a bank txn):", from, subject);
-        return;   // 静默丢弃系统退信
-      }
-      // 不是退信但读不懂 → 存进「读不到」，绝不静默丢账（铁律不变）
-      await logMail("unparsed", unparsedNote(text));   // v10.13 读不到也把抓得到的重点写在清单上
-      console.log("unparsed -> inbox:", from, subject);
-      return;
-    }
-
-    let saved = 0;
-    const notes = [];                 // v10.12 没记成的每一笔，各自写一句为什么
-    for (const r of rows) {
-      // 自动分类：先查商家记忆表，查不到留空由前端猜
-      // v4.0：查商家记忆 —— 分类**和你给它取的名字**都套上
-      /** @type {any} */ let category = null;
-      /** @type {any} */ let subCat = null;
-      try {
-        const mk = merchantKey(r.merchant);
-        const hit = isGeneric(mk) ? null : await env.DB.prepare(
-          "SELECT category, display, sub, is_hint FROM merchant_rules WHERE merchant_key=?").bind(mk).first();
-        if (hit) {
-          /* ⚠️ v10.20 收入**不套**支出的分类记忆：收入和支出是**两套分开的分类**，商家记忆（merchant_rules）
-             只为支出而记（rememberRule 对收入 return，从不写分类）。但同一个对手方可能既退过你钱（收入）
-             又被你付过钱（支出）—— 那条支出留下的分类规则**绝不能**倒贴到这次收入上。改名（display）
-             照样借用（把银行那串丑名字换成你取的名字，收入也想要），只有 category 挡住。
-             （就算不挡，前端 catKey 也会把收入的分类重映到收入分类空间，这里挡住是让**存进库的那格**
-             也干净、可测，彻底断掉「收入沾到支出分类」的念想。） */
-          if (hit.category && r.type !== "income") category = hit.category;
-          if (hit.display) r.merchant = hit.display;   // 银行那串丑名字 → 换成你取的名字
-          /* v9.77 sub 只预填不锁：超市这种一家店多种 sub（衣服/包/鞋），进账时**不再自动套**上次的 sub
-             —— 否则买包也被标成衣服。分类照锁（category 照常自动套），sub 改成「进账留空、
-             你打开编辑时前端才用上次的 sub 当预填提示、随便改」。食物的 sub 仍按时间重算（下面那行）。 */
-          /* v9.72 提示型规则（转账给人）：分类照样写进 category 当预填，
-             「是提示还是硬规则」由前端读 /api/data 回的 rules[k].h 决定（编辑弹窗的开关默认值）。
-             ⚠️ v9.89：这里本来有一行 `r.catIsHint = true` —— r 不会回给任何人、也没写进 expenses，
-                全档没有第二个地方读它，是死赋值。删掉，免得下次有人以为后端真的分了两条路。 */
-        }
-      } catch (e) { console.log("rule lookup:", e.message); }
-      if (category === FOOD_KEY) subCat = foodSub(r.ts);   // 餐饮：子分类永远按交易时间重算
-      try {
-        /* v11.05 type 以前写死 'expense'。现在读 r.type（parser 没设就默认 expense，现有 8 支行为不变；
-           只有 parseMariBankRefund 会设 'income'）。用局部变量 rtype 绑，不写成 r.type ——
-           这样静态检查器 §11 不会因此要求「每支 parser 都得有 type 栏位」而误报。 */
-        const rtype = r.type === "income" ? "income" : "expense";
-        const off = rtype === "income" ? await offsetForMerchant(env, r.merchant) : 0;   // v10.19 退款邮件：按这家的记忆自动带上「抵扣支出」
-        const res = await env.DB.prepare(
-          `INSERT OR IGNORE INTO expenses
-           (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(r.ts, r.amount, r.currency, r.merchant, r.card_last4, r.source, r.raw, r.hash, rtype, category, subCat, off).run();
-        if (res.meta && res.meta.changes) saved++;
-        else notes.push(await skipNote(env, r));                      // v10.12 撞指纹 → 讲清楚撞到哪一笔
-      } catch (e) { console.log("insert error", e.message); notes.push(errNote(r, e)); }
-    }
-    // 读懂了 → 存进「已记录」，并写清楚记了什么
-    const summary = sumLine(rows, notes);
-    /* v10.12 一笔都没存进去、而且是**抛错**（不是撞指纹）→ 记成「读不到」，红角标提醒你。
-       照地基那条：绝不静默丢账 —— 存不进去还标「已记录」，等于骗自己。 */
-    const hardFail = saved === 0 && notes.some((n) => n.indexOf("存不进去") >= 0);
-    await logMail(hardFail ? "unparsed" : "parsed", summary, hashList(rows));
-
-    console.log(`parsed=${rows.length} saved=${saved} from=${from}`);
-    } catch (e) {
-      console.log("email() FAILED:", (e && e.message) || e);
-      try {
-        await env.DB.prepare(
-          "INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        ).bind(sgIso(), from || "?", subject || "（收信时出错）",
-               String(text || rawFull || "").slice(0, 8000), "new", "unparsed",
-               "⚠️ 收信时程序出错，这封没记账：" + ((e && e.message) || e)).run();
-      } catch (e2) {
-        console.log("email() 保底写收件箱也失败:", (e2 && e2.message) || e2);
-        throw e;   // 连收件箱都进不去 → 让它退信，你会收到 bounce，总好过悄无声息地不见
-      }
-    }
+    const h = message.headers;
+    await ingestMail(env, {
+      getRaw: () => streamToText(message.raw),
+      from: message.from || "",
+      subject: (h && h.get("subject")) || "",
+      mid: (h && h.get("message-id")) || "",
+      via: "forward",
+    });
   },
 
   /* ---------------- API 入口 ---------------- */
@@ -1532,8 +1400,16 @@ export default {
         }
         const st = await gdState(env);
         st.refresh_token = j.refresh_token;
+        delete st.last_error; delete st.last_error_at;
         await gdSave(env, st);
         let extra = "";
+        /* v10.50 重新授权后马上试一次 Gmail 直读（不用等下一格 cron），结果写在这页给你看。失败不影响 Drive。 */
+        try {
+          await gmSave(env, { ...(await gmState(env)), last_try: 0, last_error: null, err_code: null });
+          const g = await cronGmail(env, Date.now());
+          extra += g && g.ok ? `\n\n📬 Gmail 直读也通了：看了 ${g.listed} 封 OCBC 的信，补进 ${g.ingested} 封。`
+                             : `\n\n⚠️ Gmail 直读还不行：${(g && g.error) || "?"}`;
+        } catch (e) { extra += "\n\n⚠️ Gmail 直读试跑出错：" + e.message; }
         try { const b = await gdBackup(env); extra = `\n\n已经立刻备份了一份到「${GD_FOLDER}」资料夹（${b.size} 字节）。`; }
         catch (e) { extra = "\n\n（授权成功，但第一次备份失败：" + e.message + "）"; }
         return T(`✅ Google Drive 连好了！\n以后每月 1 号 Worker 会自己备份到「${GD_FOLDER}」资料夹，\n永远覆盖同一个档，不会越存越多。` + extra +
@@ -1975,7 +1851,7 @@ export default {
           client_id: gdId(env),
           redirect_uri: redirect,
           response_type: "code",
-          scope: GD_SCOPE + " " + GC_SCOPE,   // v9.1 一次把 Drive + Calendar 都要了
+          scope: GD_SCOPE + " " + GC_SCOPE + " " + GM_SCOPE,   // v9.1 Drive + Calendar；v10.50 再加 Gmail 只读
           include_granted_scopes: "true",     // 增量授权：不会把已经给过的 Drive 权限弄掉
           access_type: "offline",       // ← 没有这个就没有 refresh_token
           prompt: "consent",            // ← 没有这个，第二次授权 Google 不会再给 refresh_token
@@ -2567,6 +2443,7 @@ export default {
         const _ret = await getRetention(env);
         let _retLast = null; try { const _rl = await g("SELECT v FROM app_settings WHERE k='retention_last'"); if (_rl) _retLast = JSON.parse(_rl.v); } catch (e) {}
         const _retReady = !!(gauth && lastBackup && (Date.now() - new Date(lastBackup).getTime()) < 40 * 86400000);
+        let gmail = null; try { const _gm = await g("SELECT v FROM app_settings WHERE k='gmail_pull'"); if (_gm) { const j = JSON.parse(_gm.v) || {}; gmail = { last_try: j.last_try || 0, last_ok: j.last_ok || 0, error: j.last_error || null, code: j.err_code || null, total: j.total || 0 }; } } catch (e) {}   // v10.50 Gmail 直读状态
         return json({
           ok: true,
           /* v10.10：以前这里只回 schema_version（D1 迁移到第几条），**没有 worker 自己的版本**
@@ -2595,6 +2472,7 @@ export default {
           retention_last: _retLast,
           retention_cutoff: expCutoff(_ret.months),
           retention_ready: _retReady,
+          gmail_pull: gmail,                // v10.50 {last_try,last_ok,error,code,total}｜null=还没跑过
         });
       }
 
@@ -2816,6 +2694,289 @@ async function cronInboxQuiet(env, nowMs) {
   if (n) console.log(`cron inbox quiet: ${dayId} 自动标已看 ${n} 封`);
   await putSetting(env, "inbox_quiet_day", dayId);
   return { ran: true, dayId, quieted: n };
+}
+
+/* ════ v10.50 收一封信：解析 → 记账 → 写收件箱（以前就是 email() 的本体）════
+   src = { getRaw: () => Promise<整封 MIME 原文>, from, subject（原始信头，可能是 =?utf-8?..?=）, mid, via: 'forward'|'gmail' }
+   回传 { kind: 'parsed'|'unparsed'|'bounce'|'error', saved } 或 { dup: true }（gmail 那条路撞到已收过的）。
+   ⚠️ 转发那条路的行为一个字没变；连 D1 都挂了照旧 throw（转发那边会退信，gmail 那边下次再试）。 */
+async function ingestMail(env, src) {
+    /* ═══ v10.13 最外层保险（这一整支以前**完全没有 try/catch**）═══
+       Cloudflare Email Worker 的规矩：`email()` 一旦抛出未捕捉的错误，这封信就会被**拒收**，
+       寄件人（＝你的 Gmail 自动转发）收到一封「Message blocked」退信 —— 而账这边什么都没有。
+       以前只要 ensureSchema / D1 / 任何一支 parser 抛错，就是这个下场。
+       现在：出错先尽最大努力把这封信塞进收件箱「读不到」，你至少看得见、还能按「重新识别」；
+       连塞都塞不进去（D1 整个挂了）才把错误抛回去 —— 那时候退信反而是对的，
+       因为静默吞掉才是最糟的（地基那条：绝不静默丢账）。 */
+    let rawFull = "", from = "", subject = "", text = "";
+    const mid = String(src.mid || "").trim().slice(0, 300) || null;   // v10.50 Message-ID（去重用）
+    try {
+    await ensureSchema(env);
+    /* v10.50 Gmail 直读那条路：这封信已经从转发那条路进来过（同一个 Message-ID）→ 跳过，收件箱不会重复。
+       ⚠️ 只挡 gmail 这条路；转发那条路（email()）照旧每封都收，行为一个字没变。 */
+    if (src.via === "gmail" && mid) {
+      const hit = await env.DB.prepare("SELECT id FROM inbox WHERE mid=? LIMIT 1").bind(mid).first();
+      if (hit) return { dup: true };
+    }
+    rawFull = await src.getRaw();
+    from = String(src.from || "").toLowerCase();
+    /* ⚠️⚠️ v10.12 这三行是这一轮的核心（下面整条分流链一个字都没动，只是喂进去的东西换了）：
+       以前喂的是**整封 MIME 原文**（信头 + 可能是 base64 的正文）——
+         · 信头排在正文前面 → 松正则先咬到信头（参考号抓成 "erences"，全部互撞 → 假重复）
+         · 正文是 base64 时根本读不出金额 → 掉进「读不到」，还把信头当原文给你看（乱码）
+       现在喂的是抽出来的可读正文；抽不动就原样退回原文，所以**绝不会比以前差**。
+       标题单独接在前面：像「PayNow transfer made」这种关键词常常只在标题里，
+       而标题没有数字/日期，不会污染金额、日期、参考号那几条正则。 */
+    subject = decodeMimeWords(src.subject || "");
+    text = mailText(rawFull);
+    const raw = (subject ? subject + "\n" : "") + text;
+    let rows = [];
+    /* v10.10 NETS QR 放**第一位**：这封信正文里有 "OCBC"、页尾还可能有 "PayNow"，
+       排在后面会被那两条分支先抢走（v9.93 踩过一模一样的坑：页尾一句 top up with PayNow
+       就把整封卡消费信劫进 PayNow 分支）。isNetsQR 要求两个 NETS 专属字串同时出现，
+       够窄，抢不到别人的信；放第一位则保证没人抢得走它。 */
+    /* ⚠️⚠️ v10.13 这条链以前也是一串 `else if` = **认领即独占**，跟 parseRaw v10.13 修的是同一个病。
+       实测（照片二那封 NETS 通知，表格排版把冒号放在值那一行）：`isNetsQR` 认领 → `parseNETS` 抓不到
+       → 回 [] → **直接判死进「读不到」**，后面的 PayNow / OCBC 一支都没机会试。
+       现在改成「门开了就试，抓不到就继续往下试」。顺序一个字没动，只会多认出账。
+       ⚠️ 这条链**刻意不含**三支截图 parser（parsePayLahShot / parseTnGShot / parseMaybankShot）——
+       parsePayLahShot 抓商家是 `You paid (.+)`，邮件里 "You paid" 常常自己一行 → 商家变空 →
+       退回通用名，比 parseDBS 读 `To :` 差。截图那三支只在 parseRaw 那条链上。 */
+    const chain = [
+      [() => /DBS|digibank|POSB/i.test(raw) && /received\s+[A-Z]{3}\s*[\d,]+\.\d{2}\s+via\s+PayNow/i.test(raw), () => parseDBSPayNowIn(raw)],
+      [() => isNetsQR(raw), () => parseNETS(raw)],
+      [() => isPayNowTransfer(raw), () => parsePayNow(raw)],
+      [() => /MariBank/i.test(raw) && (/received\s+a\s+refund/i.test(raw) || /Refunded\s*Amount/i.test(raw)), () => parseMariBankRefund(raw)],
+      [() => /MariBank/i.test(raw) || from.includes("maribank"), () => parseMariBank(raw)],
+      [() => /PayLah/i.test(raw) && /refund\s+transaction/i.test(raw), () => parsePayLahRefund(raw)],
+      [() => raw.includes("PayLah") || from.includes("dbs"), () => parseDBS(raw)],
+      [() => raw.includes("OCBC") && /deposit\s+(?:was\s+made|in\s+your\s+account)/i.test(raw), () => parseOCBCRefund(raw)],
+      [() => raw.includes("OCBC") && /withdrawal\s+made|withdrawn\s+from\s+your\s+account/i.test(raw), () => parseOCBCWithdrawal(raw)],
+      [() => raw.includes("OCBC") || from.includes("ocbc"), () => parseOCBC(raw)],
+    ];
+    for (const [hit, run] of chain) {
+      let ok = false;
+      try { ok = !!hit(); } catch (e) { ok = false; }
+      if (!ok) continue;
+      let r = [];
+      try { r = /** @type {any} */ (run() || []); } catch (e) { console.log("parser threw:", e && e.message); r = []; }
+      if (r.length) { rows = r; break; }
+    }
+    rows = dedupeRows(rows);   // v10.13 同封信内指纹重复的（plain + html 两份）先收干净，见 dedupeRows
+
+    /* v6.0：**每一封**转发进来的邮件都存进 inbox（不再只存解析失败的）。
+       你转的不只是消费提醒 —— 还有对账单、通知之类。现在全部都有记录，
+       app 里分两个 tab：「已记录」= 读懂并且记了账的；「读不到」= 我没看懂的。 */
+    const logMail = async (kind, summary, hashes) => {
+      try {
+        await env.DB.prepare(
+          "INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary, hashes, mid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        /* v10.12 存的是**可读正文**（mailText），不再是整封 MIME。
+           收件箱那个原文框以前给你看的是 Received / ARC-Seal 那堆信头 —— 没有任何用处。
+           而且现在「你看到的」＝「parser 读到的」，下次再出事，你截的图就是我要查的东西。
+           8000 字上限不动：正文比原文短很多，装得下的真内容反而变多了。 */
+        ).bind(sgIso(), from, subject, text.slice(0, 8000),
+               kind === "parsed" ? "done" : "new", kind, summary || null, hashes || null, mid).run();
+      } catch (e) { console.log("inbox insert failed:", e.message); }
+      await purgeInbox(env);          // 顺手清掉 3 个月前的
+    };
+
+    // 一封都没解析出来
+    if (!rows.length) {
+      /* v11.05 挡转发回圈的垃圾：**解析不出交易（rows 已空）＋ 又是确定的退信** → 直接丢掉，不进 inbox。
+         回圈时会产生一堆 mailer-daemon 退信 / delivery-status，全是垃圾，会灌爆「读不到」。
+         ⚠️⚠️ 双保险，为什么绝不会误伤真账：真银行信**一定解析得出金额** → rows 非空 → 根本走不到这个分支；
+              就算哪天有封真信没解析出来，它也**绝不会是** mailer-daemon 发的退信 / delivery-status 封装，
+              → isBounce=false → 照旧进「读不到」让你看。所以「真金白银的信一封都不会被丢」。 */
+      if (isBounce(from, rawFull)) {
+        console.log("bounce/DSN dropped (not a bank txn):", from, subject);
+        return { kind: "bounce" };   // 静默丢弃系统退信
+      }
+      // 不是退信但读不懂 → 存进「读不到」，绝不静默丢账（铁律不变）
+      await logMail("unparsed", unparsedNote(text));   // v10.13 读不到也把抓得到的重点写在清单上
+      console.log("unparsed -> inbox:", from, subject);
+      return { kind: "unparsed", saved: 0 };
+    }
+
+    let saved = 0;
+    const notes = [];                 // v10.12 没记成的每一笔，各自写一句为什么
+    for (const r of rows) {
+      // 自动分类：先查商家记忆表，查不到留空由前端猜
+      // v4.0：查商家记忆 —— 分类**和你给它取的名字**都套上
+      /** @type {any} */ let category = null;
+      /** @type {any} */ let subCat = null;
+      try {
+        const mk = merchantKey(r.merchant);
+        const hit = isGeneric(mk) ? null : await env.DB.prepare(
+          "SELECT category, display, sub, is_hint FROM merchant_rules WHERE merchant_key=?").bind(mk).first();
+        if (hit) {
+          /* ⚠️ v10.20 收入**不套**支出的分类记忆：收入和支出是**两套分开的分类**，商家记忆（merchant_rules）
+             只为支出而记（rememberRule 对收入 return，从不写分类）。但同一个对手方可能既退过你钱（收入）
+             又被你付过钱（支出）—— 那条支出留下的分类规则**绝不能**倒贴到这次收入上。改名（display）
+             照样借用（把银行那串丑名字换成你取的名字，收入也想要），只有 category 挡住。
+             （就算不挡，前端 catKey 也会把收入的分类重映到收入分类空间，这里挡住是让**存进库的那格**
+             也干净、可测，彻底断掉「收入沾到支出分类」的念想。） */
+          if (hit.category && r.type !== "income") category = hit.category;
+          if (hit.display) r.merchant = hit.display;   // 银行那串丑名字 → 换成你取的名字
+          /* v9.77 sub 只预填不锁：超市这种一家店多种 sub（衣服/包/鞋），进账时**不再自动套**上次的 sub
+             —— 否则买包也被标成衣服。分类照锁（category 照常自动套），sub 改成「进账留空、
+             你打开编辑时前端才用上次的 sub 当预填提示、随便改」。食物的 sub 仍按时间重算（下面那行）。 */
+          /* v9.72 提示型规则（转账给人）：分类照样写进 category 当预填，
+             「是提示还是硬规则」由前端读 /api/data 回的 rules[k].h 决定（编辑弹窗的开关默认值）。
+             ⚠️ v9.89：这里本来有一行 `r.catIsHint = true` —— r 不会回给任何人、也没写进 expenses，
+                全档没有第二个地方读它，是死赋值。删掉，免得下次有人以为后端真的分了两条路。 */
+        }
+      } catch (e) { console.log("rule lookup:", e.message); }
+      if (category === FOOD_KEY) subCat = foodSub(r.ts);   // 餐饮：子分类永远按交易时间重算
+      try {
+        /* v11.05 type 以前写死 'expense'。现在读 r.type（parser 没设就默认 expense，现有 8 支行为不变；
+           只有 parseMariBankRefund 会设 'income'）。用局部变量 rtype 绑，不写成 r.type ——
+           这样静态检查器 §11 不会因此要求「每支 parser 都得有 type 栏位」而误报。 */
+        const rtype = r.type === "income" ? "income" : "expense";
+        const off = rtype === "income" ? await offsetForMerchant(env, r.merchant) : 0;   // v10.19 退款邮件：按这家的记忆自动带上「抵扣支出」
+        const res = await env.DB.prepare(
+          `INSERT OR IGNORE INTO expenses
+           (ts, amount, currency, merchant, card_last4, source, raw, hash, type, category, sub, offset)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(r.ts, r.amount, r.currency, r.merchant, r.card_last4, r.source, r.raw, r.hash, rtype, category, subCat, off).run();
+        if (res.meta && res.meta.changes) saved++;
+        else notes.push(await skipNote(env, r));                      // v10.12 撞指纹 → 讲清楚撞到哪一笔
+      } catch (e) { console.log("insert error", e.message); notes.push(errNote(r, e)); }
+    }
+    // 读懂了 → 存进「已记录」，并写清楚记了什么
+    const summary = sumLine(rows, notes);
+    /* v10.12 一笔都没存进去、而且是**抛错**（不是撞指纹）→ 记成「读不到」，红角标提醒你。
+       照地基那条：绝不静默丢账 —— 存不进去还标「已记录」，等于骗自己。 */
+    const hardFail = saved === 0 && notes.some((n) => n.indexOf("存不进去") >= 0);
+    await logMail(hardFail ? "unparsed" : "parsed", summary, hashList(rows));
+
+    console.log(`parsed=${rows.length} saved=${saved} from=${from}`);
+    return { kind: hardFail ? "unparsed" : "parsed", saved };
+    } catch (e) {
+      console.log("email() FAILED:", (e && e.message) || e);
+      try {
+        await env.DB.prepare(
+          "INSERT INTO inbox (ts, sender, subject, raw, status, kind, summary, mid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(sgIso(), from || "?", subject || "（收信时出错）",
+               String(text || rawFull || "").slice(0, 8000), "new", "unparsed",
+               "⚠️ 收信时程序出错，这封没记账：" + ((e && e.message) || e), mid).run();
+      } catch (e2) {
+        console.log("email() 保底写收件箱也失败:", (e2 && e2.message) || e2);
+        throw e;   // 连收件箱都进不去 → 让它退信，你会收到 bounce，总好过悄无声息地不见
+      }
+      return { kind: "error" };
+    }
+}
+
+/* ════ v10.50 Gmail 直读（OCBC 户口的信）════
+   为什么要有：2026-12-25 起 OCBC 把 ocbc.com 的 DMARC 从 quarantine 改成 **reject**。
+   Gmail 自动转发 → Cloudflare Email Routing 收信时 DMARC 不过 → **在 SMTP 那一层直接 550 拒收**，
+   worker 的 email() 根本没机会跑（所以改 email() 救不回来）。被挡的是 Notifications@ocbc.com（360 户口的
+   PayNow / NETS QR / 转账 / 付账单）和 documents@ocbc.com（对账单）；信用卡提醒（notify.ocbc.com）、DBS、MariBank 都没事。
+   做法：cron 每格看一眼，**最多 10 分钟真的打一次 Gmail**（失败就 60 分钟）：
+   · 只搜 GM_SENDERS 这几个寄件人、最近 2 天（第一次跑看 7 天，把被挡掉的那几封补回来）。
+   · 每封拿 format=raw（跟转发进来的是同一份 MIME 原文）→ 丢进 ingestMail → 跟转发那条路**完全同一套**解析/记账/收件箱。
+   · 去重三层：① gmail_pull.seen 记住处理过的 Gmail id；② 收件箱 mid（Message-ID）已经有 → 跳过（转发那条路先到的话）；
+     ③ 真的记账还有 expenses.hash 的 INSERT OR IGNORE。所以就算 OCBC 哪天改回来、两条路都到，也只会有一笔。
+   · 一次最多处理 GM_MAX_PER_RUN 封（Workers 一次请求的子请求有上限），剩的下一格接着做。
+   · 没连 Google → 完全不动（一次请求都不打）。旧 token 没有 Gmail 权限 → 记 err_code='need_reauth'，自检显示要重连。
+   状态存 app_settings 'gmail_pull'：{last_try, last_ok, last_error, err_code, seen:[...], total} */
+const GM_SENDERS = ["notifications@ocbc.com", "documents@ocbc.com"];
+const GM_GAP = 10 * 60 * 1000;
+const GM_ERR_GAP = 60 * 60 * 1000;
+const GM_MAX_PER_RUN = 10;
+const GM_SEEN_MAX = 300;
+async function gmState(env) {
+  const row = await env.DB.prepare("SELECT v FROM app_settings WHERE k='gmail_pull'").first();
+  if (!row) return {};
+  try { return JSON.parse(row.v) || {}; } catch (e) { return {}; }
+}
+async function gmSave(env, obj) { await putSetting(env, "gmail_pull", JSON.stringify(obj)); }
+
+/* 整封 MIME 原文的信头里拿一个栏位（续行先接起来）。只看第一个空行之前。 */
+function rawHeader(raw, name) {
+  const s = String(raw || "");
+  const cut = s.search(/\r?\n\r?\n/);
+  const head = (cut >= 0 ? s.slice(0, cut) : s.slice(0, 16000)).replace(/\r?\n[ \t]+/g, " ");
+  const m = head.match(new RegExp("^" + name + ":[ \\t]*(.*)$", "im"));
+  return m ? m[1].trim() : "";
+}
+function addrOf(v) {
+  const s = String(v || "");
+  const m = s.match(/<([^>\s]+@[^>\s]+)>/) || s.match(/([^\s<>"]+@[^\s<>"]+)/);
+  return (m ? m[1] : s).toLowerCase();
+}
+/* Gmail 的 raw = base64url 的原始位元组 → 跟 streamToText 一样用 UTF-8 解成字串 */
+function b64urlText(b64) {
+  let t = String(b64 || "").replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+  while (t.length % 4) t += "=";
+  const bin = atob(t), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(u);
+}
+/* Gmail API 回非 2xx → 归类成一句人话 + 代码（自检用） */
+function gmErr(status, body) {
+  const b = String(body || "");
+  if (status === 403 && /SERVICE_DISABLED|has not been used|is disabled/i.test(b))
+    return { code: "api_disabled", msg: "Google Cloud 里还没打开 Gmail API" };
+  if (status === 403 || status === 401)
+    return { code: "need_reauth", msg: "Google 授权里没有 Gmail 只读权限 —— 要重新连 Google 一次" };
+  if (status === 429) return { code: "rate", msg: "Gmail 限速，等一下会自己再试" };
+  return { code: "http_" + status, msg: "Gmail 回 " + status + "：" + b.slice(0, 120) };
+}
+
+async function cronGmail(env, nowMs) {
+  const gd = await gdState(env);
+  if (!gd.refresh_token) return { ran: false, why: "not_connected" };
+  const st = await gmState(env);
+  const gap = st.last_error ? GM_ERR_GAP : GM_GAP;
+  if (st.last_try && nowMs - st.last_try < gap - 60000) return { ran: false, why: "recent" };
+  st.last_try = nowMs;
+  await gmSave(env, st);   // 先标记再打：失败也照间隔等，不每 5 分钟狂打
+  const fail = async (code, msg) => {
+    st.last_error = msg; st.err_code = code; st.last_error_at = new Date(nowMs).toISOString();
+    await gmSave(env, st);
+    console.log("cron gmail:", code, msg);
+    return { ran: true, ok: false, error: msg, code };
+  };
+  let tok;
+  try { tok = await gdAccessToken(env); }
+  catch (e) { return fail("token", "Google 授权失效（" + String(e.message).slice(0, 80) + "）—— 要重新连 Google"); }
+  const H = { Authorization: "Bearer " + tok };
+  const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
+  const first = !st.last_ok;
+  const q = "from:(" + GM_SENDERS.join(" OR ") + ") newer_than:" + (first ? 7 : 2) + "d";
+  const lr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100&q=" + encodeURIComponent(q), { headers: H });
+  if (!lr.ok) { const e = gmErr(lr.status, await lr.text()); return fail(e.code, e.msg); }
+  const lj = await lr.json();
+  const ids = ((lj && lj.messages) || []).map((m) => m && m.id).filter(Boolean);
+  const todo = ids.filter((id) => !seen.has(id)).reverse();   // Gmail 新的在前 → 反过来，旧的先记
+  let ingested = 0, dup = 0, done = 0, err = null;
+  for (const id of todo.slice(0, GM_MAX_PER_RUN)) {
+    const mr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/" + encodeURIComponent(id) + "?format=raw", { headers: H });
+    if (!mr.ok) { err = gmErr(mr.status, await mr.text()); break; }
+    const mj = await mr.json();
+    const rawFull = b64urlText(mj && mj.raw);
+    /* ⚠️ ingestMail 只有在 D1 整个挂掉时才会 throw → 这时不标 seen，下次再试（不会丢）。 */
+    const r = await ingestMail(env, {
+      getRaw: async () => rawFull,
+      from: addrOf(rawHeader(rawFull, "From")),
+      subject: rawHeader(rawFull, "Subject"),
+      mid: rawHeader(rawFull, "Message-ID"),
+      via: "gmail",
+    });
+    seen.add(id); done++;
+    if (r && r.dup) dup++; else ingested++;
+  }
+  /* seen 只留「这次清单里还看得到的」+ 上限 —— 2 天前的 id 不会再被搜到，留着没用 */
+  const keep = new Set(ids);
+  st.seen = [...seen].filter((id) => keep.has(id)).slice(-GM_SEEN_MAX);
+  st.total = (st.total || 0) + ingested;
+  if (err) return fail(err.code, err.msg);
+  st.last_ok = nowMs; st.last_error = null; st.err_code = null;
+  await gmSave(env, st);
+  if (done) console.log(`cron gmail: 清单 ${ids.length} 封 · 新的 ${todo.length} · 这次处理 ${done}（补进 ${ingested} · 转发已收过 ${dup}）`);
+  return { ran: true, ok: true, listed: ids.length, todo: todo.length, ingested, dup, left: Math.max(0, todo.length - done) };
 }
 
 /* ════ v10.46 Google 日历：cron 在后台定时拉（不用开 app）════

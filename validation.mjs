@@ -82,6 +82,7 @@ const WORKER_EXPORTS = [
   /* 日历那组 */ 'gcWindow', 'wOccur', 'modApply', 'wNotifyAt', 'wLead', 'wIso', 'wIdx', 'wDay', 'wWd',
   'wAdd', 'wHm', 'nlClean', 'nlRead', 'repCols', 'modRead', 'modWrite', 'repFromRow',
   /* v10.45 定期账单 cron */ 'importExpenses', 'recurringRows', 'cronRecurring', /* v10.49 收件箱 */ 'cronInboxQuiet', 'inboxQuiet',
+  /* v10.50 Gmail 直读 */ 'cronGmail', 'ingestMail', 'rawHeader', 'b64urlText', 'GM_GAP', 'GM_ERR_GAP', 'GM_MAX_PER_RUN', 'GM_SENDERS',
   /* v10.46 Google 日历 cron */ 'gcSync', 'cronGcal', 'GC_CRON_GAP',
   /* v10.47 备份 / 还原 */ 'MIGRATIONS', 'BACKUP_SETTINGS',
 ];
@@ -525,6 +526,8 @@ head('11. parser 接线');
      改法：锚点抓到 try 的结尾（分流链整段都在里面），抓不到就换下一个锚点，
      全都抓不到才 WARN；而且**抓到了也要回头验一下里面真的有 parser**，抓歪了要出声。 */
   const EM_ANCHORS = [
+    /* v10.50 收信本体从 email() 搬进 ingestMail()（email() 只剩薄包装）→ 先抓 ingestMail，旧 worker 才退回 email() */
+    /async function ingestMail\(env[\s\S]*?\n\s*\}\s*catch/,
     /async email\(message[\s\S]*?\n\s*\}\s*catch/,   // 到 try 的结尾
     /async email\(message[\s\S]*?\n {0,4}\},?\n/,    // 退路：到第一个浅缩排的 }
   ];
@@ -2651,7 +2654,7 @@ async function suiteIron(W) {
      用 Node 内建的**真 SQLite**（node:sqlite）垫成 D1，跑 worker 真的路由（/api/backup · /api/import · /api/fx）：
      备份带退款抵扣 + 设定、灾难还原（空库）数字不变、旧的本机档还原回同一个库不变两份、同一分钟两张车票还是两张、
      设定只补不覆盖、frankfurter 回错不当真缓存。重现了全 app 检查时实测到的 4 个 bug。 */
-  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）+ 收件箱（v10.49）');
+  head('§D1u 备份 / 还原 / 汇率（v10.47）+ 入口检查（v10.48）+ 收件箱（v10.49）+ Gmail 直读（v10.50）');
   let SQ = null;
   try { const ew = process.emitWarning; process.emitWarning = () => {}; try { SQ = await import('node:sqlite'); } finally { process.emitWarning = ew; } } catch (e) { SQ = null; }
   if (!SQ || !SQ.DatabaseSync) bad('这台机的 Node 没有 node:sqlite（要 Node 22.5+）');
@@ -2831,6 +2834,147 @@ async function suiteIron(W) {
         const full2 = (await call(Q, 'GET', '/api/inbox?lite=1')).j;
         (sa && sa.marked === 2 && sa.kept === 2 && s2.b === 'done' && s2.c === 'done' && s2.f === 'new' && s2.g === 'new' && n0 === n1 && n1 === 9 && badge2.badge === 2 && full2.badge === 2 && full2.lost === 2)
           ? ok('全部已看：所有月份一次标完（一封都没删，9 封都在）；真的没记进去的 2 封不碰、回 kept=2 让 app 讲出来') : bad('全部已看不对', `${JSON.stringify(sa)} ${JSON.stringify(s2)} n=${n0}->${n1} badge=${badge2 && badge2.badge}`);
+      }
+
+      /* ── v10.50 Gmail 直读（OCBC 25/12 起 DMARC=reject → Cloudflare 收信层 550 拒收转发，worker 收不到）──
+         假的 Google（token / Gmail list / Gmail get）+ 真 SQLite，跑真的 cronGmail → ingestMail → 收件箱 / 记账。
+         信件全是合成的（金额 / 参考号 / 户口尾号都是假的）。 */
+      if (typeof W.cronGmail !== 'function' || typeof W.ingestMail !== 'function') bad('worker 没导出 cronGmail / ingestMail');
+      else {
+        const MIN = 60000, T0 = Date.parse('2026-12-28T08:00:00Z');
+        const b64u = (t) => Buffer.from(t, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const qp = (h) => h.replace(/=/g, '=3D').replace(/(.{70})/g, '$1=\r\n');
+        const mime = (o) => [
+          'Delivered-To: me@example.com',
+          'Received: by 2002::1 with SMTP id x;',
+          '        Mon, 28 Dec 2026 02:17:27 -0800 (PST)',
+          'ARC-Authentication-Results: i=1; mx.google.com;',
+          '       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=ocbc.com',
+          'Date: ' + o.date,
+          'From: ' + o.from,
+          'To: ME@EXAMPLE.COM',
+          'Message-ID: <' + o.mid + '>',
+          'Subject: ' + o.subject,
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; ',
+          '\tboundary="----=_Part_1"',
+          '',
+          '------=_Part_1',
+          'Content-Type: text/html;charset=UTF-8',
+          'Content-Transfer-Encoding: quoted-printable',
+          '',
+          qp(o.html),
+          '------=_Part_1--', ''].join('\r\n');
+        const tr = (k, v) => `<tr><td>${k}</td><td>:</td><td>${v}</td></tr>`;
+        const M = {
+          pn: { id: 'g1', mid: 'pn1@ms-notif', from: 'Notifications@ocbc.com', subject: 'PayNow transfer made', date: 'Fri, 25 Dec 2026 17:31:00 +0800 (SGT)',
+                html: '<!DOCTYPE html><html><body><p>Dear Valued Customer</p><p>The following PayNow transfer has been made to SHOPEEPAY PRIVATE LIMITED using their Unique Entity Number (UEN) 201900000CSPL.</p><table>' +
+                      tr('Date', '25 Dec 2026') + tr('Time', '17:31 PM SGT') + tr('Amount', 'SGD 12.34') + tr('From your account', '360 Account (-000111)') + tr('Reference number', '2612259990000001') + '</table><p>OCBC</p></body></html>' },
+          xfer: { id: 'g2', mid: 'xf1@ms-notif', from: 'Notifications@ocbc.com', subject: 'We have processed your funds transfer request', date: 'Fri, 25 Dec 2026 18:17:25 +0800 (SGT)',
+                html: '<html><body><p>We have received your request to make the following transfer:</p><table>' + tr('Date of Transfer', '25 Dec 2026') + tr('Time of Transfer', '06.17 PM SGT') +
+                      tr('Amount', 'SGD 300.00') + tr('From your account', '360 Account (-000111)') + tr('To account', 'Me (-000222) at SOME BANK') + '</table><p>OCBC</p></body></html>' },
+          stmt: { id: 'g3', mid: 'st1@ocbc', from: 'OCBC Bank <documents@ocbc.com>', subject: 'Your OCBC e-Statement is ready', date: 'Mon, 28 Dec 2026 15:42:00 +0800 (SGT)',
+                html: '<html><body><p>Your e-Statement for 360 Account is now available. Log in to view.</p><p>OCBC</p></body></html>' },
+          fwd: { id: 'g4', mid: 'fw1@ms-notif', from: 'Notifications@ocbc.com', subject: 'NETS QR payment made', date: 'Sat, 26 Dec 2026 12:01:46 +0800 (SGT)',
+                html: '<html><body><p>The following NETS QR payment has been made:</p><table>' + tr('Date', '26 Dec 2026') + tr('Time', '12:01pm SGT') + tr('Amount', 'SGD 5.50') +
+                      tr('From your account', '360 Account (-000111)') + tr('To', 'SOME KOPITIAM') + tr('NETS merchant ID', '11100000000') + tr('Reference number', '2612260000000009') + '</table><p>OCBC</p></body></html>' },
+        };
+        const mkGm = (opt = {}) => {
+          const E = mkDb(); const calls = { token: 0, list: 0, get: 0, q: [] };
+          if (opt.connected !== false) E.db.prepare("INSERT INTO app_settings (k, v) VALUES ('gdrive', ?)").run(JSON.stringify({ refresh_token: 'r', last_backup: '2026-12-01T00:00:00Z' }));
+          E.env.GD_CLIENT_ID = 'id'; E.env.GD_CLIENT_SECRET = 'sec';
+          const G = { msgs: opt.msgs || [], listErr: opt.listErr || null };
+          const res = (status, j) => ({ ok: status < 300, status, json: async () => j, text: async () => JSON.stringify(j) });
+          E.fetch = async (u) => {
+            u = String(u);
+            if (u.startsWith('https://oauth2.googleapis.com/token')) { calls.token++; return res(200, { access_token: 'at' }); }
+            if (/gmail\/v1\/users\/me\/messages\?/.test(u)) { calls.list++; calls.q.push(decodeURIComponent(u.split('q=')[1] || '')); return G.listErr ? res(G.listErr.status, G.listErr.body) : res(200, { messages: G.msgs.map((m) => ({ id: m.id })).reverse() }); }
+            const m = u.match(/gmail\/v1\/users\/me\/messages\/([^?]+)\?format=raw/);
+            if (m) { calls.get++; const x = G.msgs.find((y) => y.id === decodeURIComponent(m[1])); return x ? res(200, { id: x.id, raw: b64u(mime(x)) }) : res(404, { error: 'nf' }); }
+            throw new Error('没预期的 fetch: ' + u);
+          };
+          return { ...E, calls, G };
+        };
+        const runG = async (E, fn) => { const rf = globalThis.fetch; globalThis.fetch = E.fetch; try { return await quietAll(fn); } finally { globalThis.fetch = rf; } };
+        const gst = (E) => { const r = E.db.prepare("SELECT v FROM app_settings WHERE k='gmail_pull'").get(); return r ? JSON.parse(r.v) : null; };
+
+        // a) 没连 Google → 一次请求都不打、什么都不写
+        {
+          const A = mkGm({ connected: false, msgs: [M.pn] });
+          const r = await runG(A, () => W.cronGmail(A.env, T0));
+          (r && r.ran === false && A.calls.token + A.calls.list + A.calls.get === 0 && gst(A) === null && A.db.prepare('SELECT COUNT(*) n FROM inbox').get().n === 0)
+            ? ok('Gmail 直读：没连 Google → 完全不动（0 个请求、0 笔写入）') : bad('没连 Google 也动了', JSON.stringify({ r, c: A.calls }));
+        }
+        // b) 主流程：第一次看 7 天；PayNow 记成账、转账 / 对账单进「读不到」；转发那条路先收过的那封跳过；再跑不重复
+        {
+          const B = mkGm({ msgs: [M.pn, M.xfer, M.stmt, M.fwd] });
+          // 先模拟「NETS 那封走转发进来了」：真的呼叫 email()（v10.50 变成 ingestMail 的薄包装）
+          const raw = mime(M.fwd);
+          const msg = { from: 'me+caf_=spend=example.com@gmail.com', raw: new Response(raw).body, headers: new Headers({ subject: M.fwd.subject, 'message-id': '<' + M.fwd.mid + '>' }) };
+          await quietAll(() => W.default.email(msg, B.env, { waitUntil() {} }));
+          const fwdRow = B.db.prepare("SELECT kind, mid FROM inbox").all();
+          const r1 = await runG(B, () => W.cronGmail(B.env, T0));
+          const ex = B.db.prepare("SELECT ts, amount, merchant FROM expenses ORDER BY ts").all();
+          const ib = B.db.prepare("SELECT sender, subject, kind, status, mid FROM inbox ORDER BY id").all();
+          const s1 = gst(B);
+          const pnOk = ex.some((x) => x.amount === 12.34 && /SHOPEEPAY/.test(x.merchant) && x.ts.startsWith('2026-12-25T17:31'));
+          const netsOk = ex.filter((x) => x.amount === 5.5).length === 1;
+          const unp = ib.filter((x) => x.kind === 'unparsed').map((x) => x.subject).sort();
+          (fwdRow.length === 1 && fwdRow[0].mid === '<fw1@ms-notif>' && r1 && r1.ok && r1.listed === 4 && r1.ingested === 3 && r1.dup === 1 && B.calls.q[0].includes('newer_than:7d') &&
+           B.calls.q[0].includes('notifications@ocbc.com') && B.calls.q[0].includes('documents@ocbc.com') && pnOk && netsOk && ex.length === 2 && ib.length === 4 &&
+           unp.length === 2 && unp[0].startsWith('We have processed') && unp[1].startsWith('Your OCBC e-Statement') &&
+           ib.filter((x) => x.mid === '<fw1@ms-notif>').length === 1 && ib.some((x) => x.sender === 'documents@ocbc.com') && s1.total === 3 && s1.seen.length === 4 && !s1.last_error)
+            ? ok('Gmail 直读：第一次看 7 天 → PayNow 记成账（时间 SGT）· 转账 / 对账单进「读不到」· 转发已收过的 NETS 那封按 Message-ID 跳过（收件箱 1 封、账 1 笔）')
+            : bad('Gmail 直读主流程不对', JSON.stringify({ r1, q: B.calls.q, ex, ib, s1, fwdRow }));
+          // 下一格 cron（5 分钟后）→ 不打；再下一格（10 分钟后）→ 看 2 天、清单里都是看过的 → 0 封 get、0 笔新
+          const g0 = B.calls.get, l0 = B.calls.list;
+          const r2 = await runG(B, () => W.cronGmail(B.env, T0 + 5 * MIN));
+          const r3 = await runG(B, () => W.cronGmail(B.env, T0 + 10 * MIN));
+          const n2 = B.db.prepare('SELECT COUNT(*) n FROM inbox').get().n, e2 = B.db.prepare('SELECT COUNT(*) n FROM expenses').get().n;
+          (r2.ran === false && B.calls.list === l0 + 1 && r3.ok && r3.ingested === 0 && B.calls.get === g0 && B.calls.q[1].includes('newer_than:2d') && n2 === 4 && e2 === 2)
+            ? ok('Gmail 直读：10 分钟内不重打；之后只看 2 天、看过的 id 不再下载 → 不重复记账、不重复进收件箱') : bad('Gmail 直读重复了 / 间隔不对', JSON.stringify({ r2, r3, calls: B.calls, n2, e2 }));
+          // 自检拿得到状态
+          const h = (await call(B, 'GET', '/api/health')).j;
+          (h && h.gmail_pull && h.gmail_pull.total === 3 && h.gmail_pull.last_ok === T0 + 10 * MIN && h.gmail_pull.error === null)
+            ? ok('/api/health 回 gmail_pull（上次成功时间 · 共补进几封 · 错误）') : bad('/api/health 没有 gmail_pull', JSON.stringify(h && h.gmail_pull));
+        }
+        // c) 旧 token 没 Gmail 权限 → need_reauth，自检看得到；失败后 60 分钟才再试
+        {
+          const C = mkGm({ msgs: [M.pn], listErr: { status: 403, body: { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Request had insufficient authentication scopes.' } } } });
+          const r1 = await runG(C, () => W.cronGmail(C.env, T0));
+          const r2 = await runG(C, () => W.cronGmail(C.env, T0 + 55 * MIN));
+          const h = (await call(C, 'GET', '/api/health')).j;
+          const D = mkGm({ msgs: [M.pn], listErr: { status: 403, body: { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Gmail API has not been used in project 123 before or it is disabled.', details: [{ reason: 'SERVICE_DISABLED' }] } } } });
+          const d1 = await runG(D, () => W.cronGmail(D.env, T0));
+          (r1.ok === false && r1.code === 'need_reauth' && r2.ran === false && C.calls.list === 1 && h.gmail_pull.code === 'need_reauth' && /重新连 Google/.test(h.gmail_pull.error) &&
+           C.db.prepare('SELECT COUNT(*) n FROM inbox').get().n === 0 && d1.code === 'api_disabled')
+            ? ok('Gmail 直读：没权限 → need_reauth（自检显示「要重新连 Google」）· Gmail API 没开 → api_disabled · 失败后 60 分钟内不重打') : bad('Gmail 直读错误处理不对', JSON.stringify({ r1, r2, d1, g: h && h.gmail_pull }));
+        }
+        // d) 一次最多处理 GM_MAX_PER_RUN 封，剩的下一格接着做，一封不漏
+        {
+          const many = Array.from({ length: W.GM_MAX_PER_RUN + 2 }, (_, i) => ({ ...M.stmt, id: 'm' + i, mid: 'many' + i + '@ocbc', subject: 'Notice ' + i }));
+          const F = mkGm({ msgs: many });
+          const r1 = await runG(F, () => W.cronGmail(F.env, T0));
+          const r2 = await runG(F, () => W.cronGmail(F.env, T0 + 10 * MIN));
+          const subs = F.db.prepare('SELECT subject FROM inbox ORDER BY id').all().map((x) => x.subject);
+          (r1.ingested === W.GM_MAX_PER_RUN && r1.left === 2 && r2.ingested === 2 && subs.length === many.length && new Set(subs).size === many.length && subs[0] === 'Notice 0')
+            ? ok(`Gmail 直读：一次最多 ${W.GM_MAX_PER_RUN} 封、旧的先记，剩的下一格补完（${many.length} 封一封不漏）`) : bad('Gmail 直读分批不对', JSON.stringify({ r1, r2, n: subs.length }));
+        }
+        // f) 重新连 Google 的同意页要多问 Gmail 只读（而且只要只读，不要能寄信 / 删信的权限）
+        {
+          const A = mkGm({});
+          const r = await W.default.fetch(new Request('https://w.test/api/gdrive/auth?token=t'), A.env, { waitUntil() {} });
+          const loc = decodeURIComponent(r.headers.get('location') || '');
+          const sc = (loc.match(/scope=([^&]+)/) || [])[1] || '';
+          (r.status === 302 && sc.includes('https://www.googleapis.com/auth/gmail.readonly') && sc.includes('drive.file') && sc.includes('calendar.readonly') && !/gmail\.(modify|send|compose)|mail\.google\.com/.test(sc) && /access_type=offline/.test(loc) && /prompt=consent/.test(loc))
+            ? ok('连接 Google 的同意页：Drive + 日历 + Gmail **只读**（没要寄信 / 改信的权限），照旧 offline + consent') : bad('Google 授权网址的 scope 不对', sc);
+        }
+        // e) 信头工具：折行、From 带名字、base64url 中文
+        {
+          const raw = 'Received: x\r\nFrom: "OCBC Bank"\r\n <Documents@OCBC.com>\r\nSubject: =?UTF-8?B?5L2g5aW9?=\r\nX-From: nope\r\n\r\nFrom: body-not-header';
+          (W.rawHeader(raw, 'From') === '"OCBC Bank" <Documents@OCBC.com>' && W.rawHeader(raw, 'Subject') === '=?UTF-8?B?5L2g5aW9?=' && W.rawHeader(raw, 'Message-ID') === '' && W.b64urlText(b64u('花费 ✓ ok')) === '花费 ✓ ok')
+            ? ok('rawHeader 接折行、不吃到正文 / X-From；b64urlText 解 UTF-8 不乱码') : bad('信头工具不对', JSON.stringify([W.rawHeader(raw, 'From'), W.rawHeader(raw, 'Subject')]));
+        }
       }
     } catch (e) { bad('§D1u 整段炸了', String(e && e.stack || e).split('\n').slice(0, 3).join(' | ')); }
   }
@@ -3889,6 +4033,26 @@ async function suiteEdit() {
       await pg.evaluate(() => { IB_KIND = 'parsed'; });
       (ib1.seen && ib1.seen.includes('42') && ib1.firstIsSeen && ib1.clear && /清空本月/.test(ib1.clear) && /42 封/.test(dlg.msg) && /不会删/.test(dlg.msg) && dlg.safe && posted && posted.action === 'seen-all' && /还有 2 封/.test(ib2.toast) && ib2.seen === null && /2 封是真的有钱没记进去/.test(ib2.lost) && retry === 'block')
         ? ok('收件箱「✓ 全部已看 · 42 封」（44 封减掉 2 封真没记进去的）：绿色在左、清空本月在右；确认框讲明不删；按完按钮消失、改成红字讲还有 2 封要亲自处理；标了已看的照样能重新识别') : bad('全部已看按钮不对', `${JSON.stringify(ib1)} ${JSON.stringify(dlg)} ${JSON.stringify(posted)} ${JSON.stringify(ib2)} retry=${retry}`);
+    }
+
+    // 8) v11.65 自检「OCBC 户口邮件」（worker v10.50 Gmail 直读）：旧 worker 不显示；没权限讲清楚怎么修；正常显示补进几封
+    {
+      const hc = await pg.evaluate(() => {
+        const base = { ok: true, worker_ver: 'v10.50', schema_version: 1, expected: 1, google_auth: true, last_backup: new Date().toISOString(), push_last_ms: Date.now(), cron_age_min: 1, server_now_ms: Date.now() };
+        const row = (h) => { const r = healthChecks({ ...base, ...h }, null).find((x) => x.n === 'OCBC 户口邮件'); return r ? r.s + '|' + r.v : null; };
+        return {
+          old: row({}),                                                        // 旧 worker：没有 gmail_pull 栏位
+          noGoogle: row({ google_auth: false, gmail_pull: null }),
+          never: row({ gmail_pull: null }),
+          reauth: row({ gmail_pull: { last_try: Date.now(), last_ok: 0, error: 'Google 授权里没有 Gmail 只读权限 —— 要重新连 Google 一次', code: 'need_reauth', total: 0 } }),
+          api: row({ gmail_pull: { last_try: Date.now(), last_ok: 0, error: 'Google Cloud 里还没打开 Gmail API', code: 'api_disabled', total: 0 } }),
+          good: row({ gmail_pull: { last_try: Date.now(), last_ok: Date.now() - 4 * 60000, error: null, code: null, total: 3 } }),
+          stale: row({ gmail_pull: { last_try: Date.now(), last_ok: Date.now() - 300 * 60000, error: null, code: null, total: 3 } }),
+        };
+      });
+      (hc.old === null && hc.noGoogle === null && /^warn\|.*还没跑过/.test(hc.never) && /^warn\|.*连接 Google.*Gmail 只读/.test(hc.reauth) && /^warn\|.*Gmail API/.test(hc.api) &&
+       /^ok\|.*4 分钟前.*共补进 3 封/.test(hc.good) && /^warn\|.*300 分钟没成功/.test(hc.stale))
+        ? ok('自检「OCBC 户口邮件」：旧 worker / 没连 Google 不显示（不误报）· 没权限 → 教你重连 · API 没开 → 教你去开 · 正常 → 几分钟前看过、补进几封') : bad('自检 OCBC 户口邮件那行不对', JSON.stringify(hc));
     }
 
     errs.length ? bad(`过程有 ${errs.length} 条报错`, errs.slice(0, 4).join('\n     ')) : ok('全程 0 报错');
