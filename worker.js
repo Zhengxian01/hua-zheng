@@ -16,7 +16,7 @@
    （先留着旧值当 fallback，是为了让你「先部署、再设 secret」也不会整个 app 401 掉。） */
 const TOKEN_DEFAULT = "";
 const appToken = (env) => env.APP_TOKEN || TOKEN_DEFAULT;
-const WORKER_VER = "v10.50";   // 改这个档就顺手 +1，方便对版本
+const WORKER_VER = "v10.51";   // 改这个档就顺手 +1，方便对版本
 
 // 背景图上限（解码后字节）。前端 compressImage 目标 260KB，这里留一倍余量。
 const MAX_BG_BYTES = 600 * 1024;
@@ -2047,6 +2047,10 @@ export default {
         if (action === "clear-unparsed") {
           const m = String(body.month || "");
           if (!/^\d{4}-\d{2}$/.test(m)) return json({ error: "month required (YYYY-MM)" }, 400);
+          /* v10.51 删之前先立墓碑（gmTomb）：不然 Gmail 直读下一次会把刚清掉的又收回来 */
+          const gm = await env.DB.prepare(
+            "SELECT mid FROM inbox WHERE COALESCE(kind,'unparsed')='unparsed' AND substr(ts,1,7)=? AND mid IS NOT NULL").bind(m).all();
+          await gmTomb(env, (gm.results || []).map((x) => x.mid));
           const r = await env.DB.prepare(
             "DELETE FROM inbox WHERE COALESCE(kind,'unparsed')='unparsed' AND substr(ts,1,7)=?").bind(m).run();
           return json({ ok: true, deleted: (r.meta && r.meta.changes) || 0 });
@@ -2093,7 +2097,7 @@ export default {
           return json({ ok: true, guess: guessTxn(_gt) });
         }
         if (action === "retry") {
-          const row = await env.DB.prepare("SELECT raw, ts, subject FROM inbox WHERE id=?").bind(id).first();
+          const row = await env.DB.prepare("SELECT raw, ts, subject, mid FROM inbox WHERE id=?").bind(id).first();
           if (!row || !row.raw) return json({ error: "not found" }, 404);
           /* v9.89 沿用原邮件的 ts 和标题 → 重试成功后那条记录还留在**它本来那个月**的收件箱里 */
           /* v10.12 标题也接在正文前面 —— 收信时 email() 就是这样喂的（标题里常有「PayNow transfer made」
@@ -2103,12 +2107,17 @@ export default {
                                     { skipUnparsedLog: true, logTs: row.ts });
           if (r.saved > 0) {
             // 认出来了：ingestRaw 已另记一笔 parsed 收件箱，这条旧的 unparsed 就删掉，别留着碍眼
+            await gmTomb(env, [row.mid]);   // v10.51 新那条没有 mid → 旧的 mid 立墓碑，Gmail 直读才不会再收一次
             await env.DB.prepare("DELETE FROM inbox WHERE id=?").bind(id).run();
           }
           return json({ ok: true, parsed: r.parsed, saved: r.saved, rows: r.rows });
         }
 
-        if (action === "delete") await env.DB.prepare("DELETE FROM inbox WHERE id=?").bind(id).run();
+        if (action === "delete") {
+          const gm = await env.DB.prepare("SELECT mid FROM inbox WHERE id=?").bind(id).first();
+          await gmTomb(env, [gm && gm.mid]);   // v10.51 你亲手删的那封，Gmail 直读不会再收回来
+          await env.DB.prepare("DELETE FROM inbox WHERE id=?").bind(id).run();
+        }
         else await env.DB.prepare("UPDATE inbox SET status='done' WHERE id=?").bind(id).run();
         return json({ ok: true });
       }
@@ -2443,7 +2452,7 @@ export default {
         const _ret = await getRetention(env);
         let _retLast = null; try { const _rl = await g("SELECT v FROM app_settings WHERE k='retention_last'"); if (_rl) _retLast = JSON.parse(_rl.v); } catch (e) {}
         const _retReady = !!(gauth && lastBackup && (Date.now() - new Date(lastBackup).getTime()) < 40 * 86400000);
-        let gmail = null; try { const _gm = await g("SELECT v FROM app_settings WHERE k='gmail_pull'"); if (_gm) { const j = JSON.parse(_gm.v) || {}; gmail = { last_try: j.last_try || 0, last_ok: j.last_ok || 0, error: j.last_error || null, code: j.err_code || null, total: j.total || 0 }; } } catch (e) {}   // v10.50 Gmail 直读状态
+        let gmail = null; try { const _gm = await g("SELECT v FROM app_settings WHERE k='gmail_pull'"); if (_gm) { const j = JSON.parse(_gm.v) || {}; gmail = { last_try: j.last_try || 0, last_ok: j.last_ok || 0, error: j.last_error || null, code: j.err_code || null, total: j.total || 0, dup_total: j.dup_total || 0, last_rescue: j.last_rescue || null, senders: GM_SENDERS.length }; } } catch (e) {}   // v10.50 Gmail 直读状态
         return json({
           ok: true,
           /* v10.10：以前这里只回 schema_version（D1 迁移到第几条），**没有 worker 自己的版本**
@@ -2712,9 +2721,10 @@ async function ingestMail(env, src) {
     const mid = String(src.mid || "").trim().slice(0, 300) || null;   // v10.50 Message-ID（去重用）
     try {
     await ensureSchema(env);
-    /* v10.50 Gmail 直读那条路：这封信已经从转发那条路进来过（同一个 Message-ID）→ 跳过，收件箱不会重复。
-       ⚠️ 只挡 gmail 这条路；转发那条路（email()）照旧每封都收，行为一个字没变。 */
-    if (src.via === "gmail" && mid) {
+    /* v10.50 / v10.51 同一封信（同一个 Message-ID）已经进过收件箱 → 跳过。
+       v10.51 起所有银行信都「转发 + Gmail 直读」两条路一起收（互为备援），哪条先到哪条记，后到的这里挡掉。
+       ⚠️ 钱的去重另外还有 expenses.hash（INSERT OR IGNORE），这里只是让收件箱不出现两封。 */
+    if (mid) {
       const hit = await env.DB.prepare("SELECT id FROM inbox WHERE mid=? LIMIT 1").bind(mid).first();
       if (hit) return { dup: true };
     }
@@ -2848,6 +2858,12 @@ async function ingestMail(env, src) {
     /* v10.12 一笔都没存进去、而且是**抛错**（不是撞指纹）→ 记成「读不到」，红角标提醒你。
        照地基那条：绝不静默丢账 —— 存不进去还标「已记录」，等于骗自己。 */
     const hardFail = saved === 0 && notes.some((n) => n.indexOf("存不进去") >= 0);
+    /* v10.51 Gmail 直读那条路：一笔都没新记、而且全是「撞指纹」（转发那条路早就记过了）→ 不写收件箱，当作重复。
+       这是 Message-ID 认不出来时的第二道保险（例如转发改过信头），收件箱不会冒出一封「已经记过」。 */
+    if (src.via === "gmail" && saved === 0 && rows.length && !hardFail) {
+      console.log("gmail: 全部撞指纹（转发早记过）→ 不写收件箱", from, subject);
+      return { dup: true };
+    }
     await logMail(hardFail ? "unparsed" : "parsed", summary, hashList(rows));
 
     console.log(`parsed=${rows.length} saved=${saved} from=${from}`);
@@ -2881,10 +2897,23 @@ async function ingestMail(env, src) {
    · 一次最多处理 GM_MAX_PER_RUN 封（Workers 一次请求的子请求有上限），剩的下一格接着做。
    · 没连 Google → 完全不动（一次请求都不打）。旧 token 没有 Gmail 权限 → 记 err_code='need_reauth'，自检显示要重连。
    状态存 app_settings 'gmail_pull'：{last_try, last_ok, last_error, err_code, seen:[...], total} */
-const GM_SENDERS = ["notifications@ocbc.com", "documents@ocbc.com"];
+/* v10.51 从「只读 OCBC 户口」扩成「所有会记账的银行信」：转发照旧是主力（即时），Gmail 直读当备援 / 对账 ——
+   哪天别家也像 OCBC 那样改 DMARC 被 Cloudflare 拒收，账照样进得来。
+   名单 = 2026-12 你 Gmail 里真的有交易提醒的寄件人。广告信（Cards_M@ocbc.com / serviceinfo@dbs.com /
+   marketing@maribank.sg）故意不列：读了也只会进「读不到」。新银行要加就往这里加。 */
+const GM_SENDERS = [
+  "paylah.alert@dbs.com",          // DBS PayLah! 付款 / 收款 / 退款
+  "ibanking.alert@dbs.com",        // DBS digibank 收到转账 / GIRO
+  "noreply@notify.ocbc.com",       // OCBC 信用卡消费
+  "notifications@ocbc.com",        // OCBC 360 户口：PayNow / NETS QR / 转账 / 付账单（12/25 起转发被拒）
+  "documents@ocbc.com",            // OCBC 对账单通知（12/25 起转发被拒）
+  "notifications@maribank.sg",     // MariBank
+];
 const GM_GAP = 10 * 60 * 1000;
 const GM_ERR_GAP = 60 * 60 * 1000;
-const GM_MAX_PER_RUN = 10;
+const GM_MAX_PER_RUN = 10;      // 一次最多「真的下载全文」几封（转发已收过的只看信头，不算在内，但有 GM_HEAD_MAX 上限）
+const GM_HEAD_MAX = 25;          // 一次最多看几封的信头（每封 1 个请求；Workers 一次执行的子请求有上限）
+const GM_LEGACY_WIN = 20 * 60 * 1000;   // 旧收件箱（v10.50 前没记 Message-ID）用「同标题 ±20 分钟」认人
 const GM_SEEN_MAX = 300;
 async function gmState(env) {
   const row = await env.DB.prepare("SELECT v FROM app_settings WHERE k='gmail_pull'").first();
@@ -2944,39 +2973,118 @@ async function cronGmail(env, nowMs) {
   catch (e) { return fail("token", "Google 授权失效（" + String(e.message).slice(0, 80) + "）—— 要重新连 Google"); }
   const H = { Authorization: "Bearer " + tok };
   const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
-  const first = !st.last_ok;
-  const q = "from:(" + GM_SENDERS.join(" OR ") + ") newer_than:" + (first ? 7 : 2) + "d";
-  const lr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100&q=" + encodeURIComponent(q), { headers: H });
-  if (!lr.ok) { const e = gmErr(lr.status, await lr.text()); return fail(e.code, e.msg); }
-  const lj = await lr.json();
-  const ids = ((lj && lj.messages) || []).map((m) => m && m.id).filter(Boolean);
+  /* 往回看几天：平常 2 天；第一次 7 天；断过（授权失效 / Google 出错）就从上次成功那天往回补，最多 7 天 */
+  const days = !st.last_ok ? 7 : Math.min(7, Math.max(2, Math.ceil((nowMs - st.last_ok) / 86400000) + 1));
+  const q = "from:(" + GM_SENDERS.join(" OR ") + ") newer_than:" + days + "d";
+  const ids = [];
+  let pageToken = "";
+  for (let pg = 0; pg < 3; pg++) {   // 一页 100 封，最多 3 页（7 天也远远用不完）
+    const lr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100&q=" + encodeURIComponent(q) +
+      (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : ""), { headers: H });
+    if (!lr.ok) { const e = gmErr(lr.status, await lr.text()); return fail(e.code, e.msg); }
+    const lj = await lr.json();
+    for (const m of (lj && lj.messages) || []) if (m && m.id) ids.push(m.id);
+    pageToken = (lj && lj.nextPageToken) || "";
+    if (!pageToken) break;
+  }
+  /* v10.51 名单第一次从「只有 OCBC 户口」扩成「全部银行」：清单里现有的信全部当作看过（不下载、不记账）。
+     这些信转发早就收过了；有的账你可能已经删掉（来源邮件跟着删了、又没墓碑）→ 不这样做就会复活。
+     （全新安装 = 从没成功过 → 照旧往回补 7 天。） */
+  if (st.last_ok && !st.wide) {
+    for (const id of ids) seen.add(id);
+    st.wide = true; st.seen = [...seen].slice(-GM_SEEN_MAX); st.last_ok = nowMs; st.last_error = null; st.err_code = null;
+    await gmSave(env, st);
+    console.log(`cron gmail: 名单扩成 ${GM_SENDERS.length} 个寄件人，现有 ${ids.length} 封当作已看过（转发早收过了）`);
+    return { ran: true, ok: true, baseline: ids.length, listed: ids.length, todo: 0, ingested: 0, dup: 0, left: 0 };
+  }
+  st.wide = true;
+  const gone = await gmGone(env);
   const todo = ids.filter((id) => !seen.has(id)).reverse();   // Gmail 新的在前 → 反过来，旧的先记
-  let ingested = 0, dup = 0, done = 0, err = null;
-  for (const id of todo.slice(0, GM_MAX_PER_RUN)) {
+  let ingested = 0, dup = 0, done = 0, heads = 0, fulls = 0, err = null;
+  const hdr = (mj, n) => { const h = ((mj && mj.payload && mj.payload.headers) || []).find((x) => String(x.name).toLowerCase() === n.toLowerCase()); return h ? String(h.value || "") : ""; };
+  for (const id of todo) {
+    if (heads >= GM_HEAD_MAX || fulls >= GM_MAX_PER_RUN) break;
+    /* ① 先只拿信头（几百字节）：转发那条路已经收过的（绝大多数）到这里就结束，不下载全文 */
+    heads++;
+    const hr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/" + encodeURIComponent(id) +
+      "?format=metadata&metadataHeaders=Message-ID&metadataHeaders=Subject", { headers: H });
+    if (!hr.ok) { err = gmErr(hr.status, await hr.text()); break; }
+    const hj = await hr.json();
+    if (await gmAlreadyIn(env, hdr(hj, "Message-ID"), decodeMimeWords(hdr(hj, "Subject")), Number(hj && hj.internalDate) || 0, gone)) {
+      seen.add(id); done++; dup++; continue;
+    }
+    /* ② 转发漏掉的 → 下载全文（format=raw，跟转发进来的是同一份 MIME）→ 同一条 ingestMail */
+    fulls++;
     const mr = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/" + encodeURIComponent(id) + "?format=raw", { headers: H });
     if (!mr.ok) { err = gmErr(mr.status, await mr.text()); break; }
     const mj = await mr.json();
     const rawFull = b64urlText(mj && mj.raw);
+    const from = addrOf(rawHeader(rawFull, "From"));
     /* ⚠️ ingestMail 只有在 D1 整个挂掉时才会 throw → 这时不标 seen，下次再试（不会丢）。 */
     const r = await ingestMail(env, {
       getRaw: async () => rawFull,
-      from: addrOf(rawHeader(rawFull, "From")),
+      from,
       subject: rawHeader(rawFull, "Subject"),
       mid: rawHeader(rawFull, "Message-ID"),
       via: "gmail",
     });
     seen.add(id); done++;
-    if (r && r.dup) dup++; else ingested++;
+    if (r && r.dup) dup++;
+    else { ingested++; st.last_rescue = { at: nowMs, from, subject: decodeMimeWords(rawHeader(rawFull, "Subject")).slice(0, 80) }; }
   }
-  /* seen 只留「这次清单里还看得到的」+ 上限 —— 2 天前的 id 不会再被搜到，留着没用 */
+  /* seen 只留「这次清单里还看得到的」+ 上限 —— 窗口外的 id 不会再被搜到，留着没用 */
   const keep = new Set(ids);
   st.seen = [...seen].filter((id) => keep.has(id)).slice(-GM_SEEN_MAX);
   st.total = (st.total || 0) + ingested;
+  st.dup_total = (st.dup_total || 0) + dup;
   if (err) return fail(err.code, err.msg);
   st.last_ok = nowMs; st.last_error = null; st.err_code = null;
   await gmSave(env, st);
-  if (done) console.log(`cron gmail: 清单 ${ids.length} 封 · 新的 ${todo.length} · 这次处理 ${done}（补进 ${ingested} · 转发已收过 ${dup}）`);
-  return { ran: true, ok: true, listed: ids.length, todo: todo.length, ingested, dup, left: Math.max(0, todo.length - done) };
+  if (done) console.log(`cron gmail: 清单 ${ids.length} 封 · 新的 ${todo.length} · 这次看了 ${done}（转发已收过 ${dup} · 转发漏掉、补进 ${ingested}）`);
+  return { ran: true, ok: true, listed: ids.length, todo: todo.length, ingested, dup, heads, fulls, left: Math.max(0, todo.length - done) };
+}
+
+/* 这封信收件箱里已经有了吗？
+   ① Message-ID 一样 → 有（v10.50 起转发 / 直读进来的每封都记了 mid）。
+   ② v10.50 之前转发进来的旧信没记 mid → 退一步认「mid 是空的 + 标题一样 + 收到时间差 20 分钟内」。
+      ⚠️ 只认 mid 是空的旧资料：直读自己写的列一定有 mid，所以「两笔同标题的 PayLah 隔 5 分钟」不会被误当成同一封而漏账。 */
+async function gmAlreadyIn(env, mid, subject, internalMs, gone) {
+  mid = String(mid || "").trim().slice(0, 300);
+  if (mid && gone && gone[mid]) return true;   // 你删掉过的 → 当作已经有了，绝不让它复活
+  if (mid) {
+    const hit = await env.DB.prepare("SELECT id FROM inbox WHERE mid=? LIMIT 1").bind(mid).first();
+    if (hit) return true;
+  }
+  if (subject && internalMs) {
+    const hit = await env.DB.prepare("SELECT id FROM inbox WHERE mid IS NULL AND subject=? AND ts BETWEEN ? AND ? LIMIT 1")
+      .bind(subject, sgIsoAt(internalMs - GM_LEGACY_WIN), sgIsoAt(internalMs + GM_LEGACY_WIN)).first();
+    if (hit) return true;
+  }
+  return false;
+}
+
+/* ════ v10.51「删过的信」墓碑 ════
+   为什么：删一笔账会连来源邮件一起删（deleteSourceEmail），收件箱也能单封删 / 清空本月「读不到」。
+   收件箱那列一没，Gmail 直读下一次就认不出「这封收过了」→ 又把它记回来 = **你删掉的账复活**。
+   所以删之前先把那封的 Message-ID 记在 app_settings 'gm_gone'（{mid: 删除时间}），Gmail 直读看到就跳过。
+   只留 8 天（直读最多往回看 7 天，再旧的根本搜不到），最多 1000 个。没有 mid 的旧信（v10.50 前）不用记：
+   直读认旧信靠「mid 是空的 + 同标题」那条，它们被删了也……会被当成新的 —— 所以 cronGmail 第一次扩大名单时
+   先把清单里现有的全部标成看过（见 cronGmail 的 wide），旧信永远不会被直读重收。 */
+const GM_GONE_DAYS = 8;
+async function gmGone(env) {
+  const row = await env.DB.prepare("SELECT v FROM app_settings WHERE k='gm_gone'").first();
+  if (!row) return {};
+  try { return JSON.parse(row.v) || {}; } catch (e) { return {}; }
+}
+async function gmTomb(env, mids) {
+  const list = (mids || []).map((m) => String(m || "").trim().slice(0, 300)).filter(Boolean);
+  if (!list.length) return;
+  try {
+    const g = await gmGone(env), now = Date.now(), cut = now - GM_GONE_DAYS * 86400000;
+    for (const m of list) g[m] = now;
+    const kept = Object.entries(g).filter(([, t]) => Number(t) >= cut).sort((a, b) => b[1] - a[1]).slice(0, 1000);
+    await putSetting(env, "gm_gone", JSON.stringify(Object.fromEntries(kept)));
+  } catch (e) { console.log("gmTomb failed:", e.message); }
 }
 
 /* ════ v10.46 Google 日历：cron 在后台定时拉（不用开 app）════
@@ -5392,7 +5500,7 @@ function unparsedNote(text) {
    一封邮件产生多笔账时，只有它名下的账**全删光了**才删这封邮件（别把还在的账的来源也删了）。 */
 async function deleteSourceEmail(env, hash) {
   try {
-    const src = await env.DB.prepare("SELECT id, hashes FROM inbox WHERE hashes LIKE ?").bind("%," + hash + ",%").all();
+    const src = await env.DB.prepare("SELECT id, hashes, mid FROM inbox WHERE hashes LIKE ?").bind("%," + hash + ",%").all();
     for (const row of (src.results || [])) {
       const hs = String(row.hashes || "").split(",").filter(Boolean);
       if (!hs.includes(hash)) continue;   // v10.0 精确确认这封确实含这个 hash —— 防 LIKE 里 _ / % 被当通配符万一误配（现有 hash 格式不含，但这样就跟 hash 内容无关、绝对不会误删）
@@ -5402,7 +5510,10 @@ async function deleteSourceEmail(env, hash) {
         const e = await env.DB.prepare("SELECT 1 FROM expenses WHERE hash=? LIMIT 1").bind(h).first();
         if (e) { othersAlive = true; break; }
       }
-      if (!othersAlive) { await env.DB.prepare("DELETE FROM inbox WHERE id=?").bind(row.id).run(); console.log("cascade-deleted source email", row.id, "for", hash); }
+      if (!othersAlive) {
+        await gmTomb(env, [row.mid]);   // v10.51 先立墓碑：Gmail 直读不会把你删掉的账再记回来
+        await env.DB.prepare("DELETE FROM inbox WHERE id=?").bind(row.id).run(); console.log("cascade-deleted source email", row.id, "for", hash);
+      }
     }
   } catch (e) { console.log("deleteSourceEmail failed:", e.message); }
 }
