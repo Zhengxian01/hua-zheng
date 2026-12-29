@@ -9364,16 +9364,18 @@ function healthChecks(h,sub){
     }
   }else C.push({s:'ok',n:'数据保留',v:'未开启 · 保留全部账（想只留最近一年，去「Google Drive 备份」页开）'});
   C.push(h.google_auth?{s:'ok',n:'Google 授权',v:'有效（备份 + 日历同步用）'}:{s:'warn',n:'Google 授权',v:'未连 —— 备份和 Google 日历同步用不了（不用可忽略）'});
-  /* v11.65 OCBC 户口邮件（worker v10.50 Gmail 直读）：OCBC 25/12 起 DMARC=reject → 转发被 Cloudflare 拒收，
-     改由 worker 自己去 Gmail 拿。这里只显示 /api/health 的 gmail_pull；没连 Google 上面那行已经提醒，不重复。
-     旧 worker 没有这个栏位（undefined）→ 不显示，不误报。 */
+  /* v11.65 / v11.66 Gmail 直读（worker v10.50 起；v10.51 从「只读 OCBC 户口」扩成全部银行，当转发的备援）。
+     OCBC 25/12 起 DMARC=reject → 转发被 Cloudflare 拒收；以后哪家再这样，直读照样收得到。
+     这里只显示 /api/health 的 gmail_pull；没连 Google 上面那行已经提醒，不重复。旧 worker 没这栏（undefined）→ 不显示。 */
   if(h.google_auth&&h.gmail_pull!==undefined){
-    const gp=h.gmail_pull, okAgo=gp&&gp.last_ok?Math.round((Date.now()-gp.last_ok)/60000):null;
+    const gp=h.gmail_pull, okAgo=gp&&gp.last_ok?Math.round((Date.now()-gp.last_ok)/60000):null, N='银行邮件 · Gmail 直读';
     const fix=gp&&gp.code==='api_disabled'?'去 Google Cloud → APIs & Services 打开「Gmail API」':'去「Google Drive 备份」按「连接 Google」重新授权一次（这次会多问 Gmail 只读）';
-    if(!gp)C.push({s:'warn',n:'OCBC 户口邮件',v:'Gmail 直读还没跑过 —— 刚部署的话等 10 分钟再看'});
-    else if(gp.error)C.push({s:'warn',n:'OCBC 户口邮件',v:`Gmail 直读失败：${gp.error} —— ${fix}`});
-    else C.push(okAgo!=null&&okAgo<90?{s:'ok',n:'OCBC 户口邮件',v:`Gmail 直读正常 · ${okAgo} 分钟前看过 · 共补进 ${gp.total||0} 封`}
-      :{s:'warn',n:'OCBC 户口邮件',v:`Gmail 直读 ${okAgo==null?'还没成功过':okAgo+' 分钟没成功'} —— 查一下后台排程`});
+    const lr=gp&&gp.last_rescue, lrD=lr&&lr.at?daysAgo(new Date(lr.at).toISOString()):null;
+    const tail=lr&&lrD!=null&&lrD<=7?` · 最近补进：${esc(String(lr.from||'?'))}（${lrD<=0?'今天':lrD+' 天前'}）`:'';
+    if(!gp)C.push({s:'warn',n:N,v:'还没跑过 —— 刚部署的话等 10 分钟再看'});
+    else if(gp.error)C.push({s:'warn',n:N,v:`失败：${gp.error} —— ${fix}`});
+    else C.push(okAgo!=null&&okAgo<90?{s:'ok',n:N,v:`正常 · ${okAgo} 分钟前看过${gp.senders?` ${gp.senders} 个银行寄件人`:''} · 转发漏掉、由它补进 ${gp.total||0} 封${tail}`}
+      :{s:'warn',n:N,v:`${okAgo==null?'还没成功过':okAgo+' 分钟没成功'} —— 查一下后台排程`});
   }
   if(sub===undefined)C.push({s:'warn',n:'通知订阅',v:'拿不到 —— iOS 要「加到主画面」并允许通知'});
   else if(!sub&&h.push_subs===0)C.push(h.weekly_report?{s:'warn',n:'通知订阅',v:'没订阅但开了周报，会收不到。去「通知」开一下'}:{s:'ok',n:'通知订阅',v:'没开通知（不用可忽略）'});
